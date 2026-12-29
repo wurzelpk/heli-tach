@@ -1,0 +1,21 @@
+# Dependencies and build output (any level)
+node_modules/
+.expo/
+dist/
+
+# Logs and OS junk
+*.log
+.DS_Store
+
+# Secrets and signing credentials — never commit
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+credentials.json
+
+# Archives
+*.zip

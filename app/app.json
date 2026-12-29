@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "android": {
+      "package": "com.thekeirs.helitach",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "com.thekeirs.helitach",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Heli Tach listens to helicopter engine and rotor sound to estimate RPM as an experimental backup tachometer. Audio is analyzed on the phone and is not recorded or sent anywhere.",
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "supportsTablet": false,
+      "icon": "./assets/icon.png"
+    },
+    "name": "Heli Tach",
+    "orientation": "portrait",
+    "plugins": [
+      "expo-dev-client",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Heli Tach listens to helicopter engine and rotor sound to estimate RPM as an experimental backup tachometer. Audio is analyzed on the phone and is not recorded or sent anywhere."
+        }
+      ]
+    ],
+    "scheme": "helitach",
+    "slug": "heli-tach",
+    "userInterfaceStyle": "dark",
+    "version": "1.0.0",
+    "icon": "./assets/icon.png",
+    "extra": {
+      "eas": {
+        "projectId": "72edb72b-0172-4146-8512-43d526085b2a"
+      }
+    },
+    "owner": "wurzel"
+  }
+}
