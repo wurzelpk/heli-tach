@@ -56,3 +56,18 @@
   Button is now **Copy log CSV** (clipboard primary, download kept as
   secondary attempt for plain Safari), and the widget persists the log
   via the hatchWidget state bridge every ~5 s and on STOP.
+
+## Full log analysis (received Dec 28 17:26 PST, blah.json)
+- 10,447 entries, 11:22:17–12:06:43 PST (44.4 min), ~4 estimates/sec,
+  v1 estimator in the widget. Saved as flight-log-2026-12-28.json;
+  graph flight-2026-12-28-rpm.png (tools/plot-flight.py).
+- Story: noisy pre-start/clutch period (single-% fit invalid while
+  engine and rotor are decoupled; ~114% alias artifact ~11:26–11:27),
+  idle ~70–75% 11:27–11:31, spool-up to governed ~11:31, then a very
+  steady 101.7% gradually drifting to 102.0% by ~11:52 and holding
+  to shutdown/stop at 12:06.
+- Confident points (conf ≥0.3, n=5,796): median 101.82%.
+  High-confidence (≥0.5, n=845): median 101.97%, p10–p90 101.58–102.08%.
+- The slow 101.7→102.0 drift is presumably real governor behavior
+  (fuel burn / density / collective), not estimator drift — worth
+  comparing against installed tach on a future flight.
