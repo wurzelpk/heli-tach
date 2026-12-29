@@ -107,8 +107,10 @@ tw = d.textlength(label, font=f)
 d.text((X(512) - tw / 2, Y(812)), label, font=f, fill=WHITE)
 
 img = img.resize((1024, 1024), Image.LANCZOS)
-img.save("/home/hatch/workspace/heli-tach/app/assets/icon.png")
+import os
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+img.save(os.path.join(ROOT, "app/assets/icon.png"))
 # small preview to check legibility at home-screen size
 img.resize((180, 180), Image.LANCZOS).save(
-    "/home/hatch/workspace/heli-tach/app/assets/icon-preview-180.png")
+    os.path.join(ROOT, "app/assets/icon-preview-180.png"))
 print("icon written")
