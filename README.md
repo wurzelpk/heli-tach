@@ -1,0 +1,235 @@
+# Heli Tach — R44 backup tachometer from microphone sound
+
+Experimental backup tach for the R44: three gauges (engine, main rotor,
+tail rotor RPM) derived entirely from the sound the phone microphone hears.
+
+**Not a substitute for the installed tachometer.** First real-flight
+validation, 2026-12-28: in the R44 at governed RPM it read **101.78%**
+while the installed tach showed **102%** (needle resolution) — see
+`FLIGHT-DATA-2026-12-28.md`. Estimator v2, tuned from that spectrum,
+reads 101.80% on the same data with higher confidence (0.64 vs 0.53).
+
+## What was built
+
+- `web/index.html` — single self-contained web page. No build, no install.
+  **Proven runnable surface: the in-chat Muse widget** — that is where it
+  got microphone access and produced the first flight spectrum. A
+  file-storage link to the HTML is NOT runnable: Safari downloads it
+  instead of rendering. Served over real HTTPS it should also run in
+  Safari, but that path is untested.
+- `app/` — Expo (SDK 58) iOS app for **TestFlight**, same estimator and
+  same knee-glanceable UI. Bundle ID `com.thekeirs.helitach`.
+- `app/src/estimator.ts` — the estimator, pure TypeScript, unit-tested.
+  The web page mirrors this logic in plain JS (marked ESTIMATOR-BEGIN/END).
+- `app/test/estimator.test.ts` — synthetic-signal tests (see below).
+- `SPEC.md` — original prep notes and constants.
+
+Both UIs are designed for a phone resting on a knee in bright cabin light:
+black background, very large numerals, high contrast, screen stays awake,
+fully passive after START — no tap targets needed in flight.
+
+**Placement:** screen up, iPhone bottom-edge microphone unobstructed and
+not pressed into clothing or leg, phone secured so it cannot slide toward
+the cyclic. Start it on the ground before engine start if you want the
+spool-up in the log.
+
+## How the estimator works (plain language)
+
+With the clutch engaged, engine, main rotor, and tail rotor are gear-locked
+at fixed ratios. So there is only **one** unknown: percent RPM. The app
+fits that single number to the microphone spectrum:
+
+1. Take a ~2-second window of sound, FFT it (32768 points).
+2. Subtract a local median noise floor (in log-frequency bands), so
+   broadband cabin noise mostly cancels and tonal peaks stand out.
+3. For each candidate percent from 55% to 115%, score how well the
+   harmonic combs of all four sound sources line up with spectrum peaks,
+   jointly:
+   - main-rotor blade-pass, 13.33 Hz at 100% (2 blades × 400 rpm)
+   - engine rotation, 44.42 Hz (2665 rpm)
+   - tail-rotor blade-pass, 79.3 Hz (2 blades × 2379 rpm)
+   - engine firing, 133.25 Hz (IO-540, 6-cyl, 3 firings/rev)
+   Harmonics are weighted down as frequency rises, so the fit does not
+   depend on high harmonics — on a knee, clothing and body shadowing damp
+   those first, and the low/mid harmonics carry the estimate.
+4. Refine the winner to ~0.01%, compute a confidence from peak prominence
+   plus margin over the best far-away alternative, and derive all three
+   gauges from the one fitted percent:
+   engine = 2665 × %, main = 400 × %, tail = 2379 × % (at 100%).
+
+Caveats built into that design: during start/clutch engagement and
+autorotation the engine and rotor decouple, so a single-percent fit is not
+valid then — expect LOW CONFIDENCE or a compromise reading. The confidence
+label (LOCKED / WEAK / LOW CONFIDENCE) is part of the instrument; a grey
+reading is the app saying "don't trust me right now."
+
+### Constants and their provenance
+
+- Main 400 rpm and engine 2665 rpm at 100%: from POH limits
+  (101% = 404 main, 102% = 408 main / 2718 engine). Solid.
+- **Tail 2379 rpm at 100%: derived** (614 fps tip speed at 102% over a
+  4 ft 10 in rotor ⇒ 2427 at 102%; driveline × 31/27 tail gearbox
+  agrees), and now corroborated by the 2026-12-28 spectrum: tail-comb
+  peaks independently gave 101.6–101.9% against the engine comb's
+  101.8%. Still worth verifying against the N129ES POH/maintenance
+  manual when convenient.
+
+## Tests
+
+In `app/`: `npm test` (10 tests, all passing) and `npm run typecheck`.
+Verified with Node v24.22.1 / npm 10.9.4.
+
+Synthetic cabin audio (harmonic combs + broadband noise) at 70%, 90%,
+101.5%, and 108% is recovered within 0.3 percentage points, including
+**knee-damped cases** where harmonics above 400 Hz are attenuated 30 dB,
+and a noise-only case correctly reports low confidence. The web estimator
+was separately checked against synthetic 48 kHz spectra (recovered within
+~0.01 points; damped case within 0.08). Estimator compute is ~7 ms per
+window in Node, so a 4×/second update rate is comfortable.
+
+The 10th test is a regression test on the real 2026-12-28 in-flight
+spectrum (`app/test/fixtures/r44-2026-12-28-1140.json`, the exact
+snapshot pasted from the widget): estimator must read 101.5–102.1%
+with confidence ≥ 0.60. v2 weights (engine firing 1.15→1.6, tail
+1.0→1.2, main blade-pass 0.55→0.25, engine rotation 0.5→0.25) were
+tuned from that spectrum — firing fundamental/2nd harmonic and tail
+harmonics dominate in reality; main/rotation are weak — without
+discarding the weak combs entirely, and synthetic amplitudes in the
+tests are fixed independently of estimator weights so tuning cannot
+move the goalposts.
+
+What tests still cannot tell us: behavior at other RPMs (spool-up,
+autorotation, decoupling), other placements, and the Expo native
+audio stream on a real device.
+
+## Using the web version (in-chat widget)
+
+1. Open the Heli Tach widget card Marge sends in chat. (A file-storage
+   link to the HTML will only download in Safari — not runnable.)
+2. On the ground, tap **START**, allow microphone access.
+3. Phone on knee: screen up, bottom-edge mic clear of clothing/leg,
+   secured against sliding toward the cyclic. Leave it alone in flight.
+4. After shutdown, tap **STOP**, then **Copy log CSV** and paste it to
+   Marge in chat. Do NOT look for it in iPhone Downloads — blob
+   downloads are silently swallowed by the widget webview; the Copy
+   buttons (clipboard) are the export path. The widget also persists
+   the log through the Muse widget state bridge every ~5 s and on
+   STOP, so Marge can read it back even if a paste fails. **Copy
+   spectrum** at stable RPM is still gold for tuning.
+
+**Data to capture for comparison:**
+- At a stable governed 101–102% (ground and/or cruise), note what the
+  installed tach shows and roughly when (clock time), so the log can be
+  lined up against truth.
+- Note phone placement (which knee, mic direction, case on/off).
+- If the reading ever looks wrong in flight, note the time and what the
+  real tach said — do not fiddle with the phone in flight to fix it.
+
+## Getting the Expo app into TestFlight (on your Mac)
+
+Your Mac holds the Apple/Expo credentials, so these steps run there.
+You did this same dance for the neti app on Dec 23, so `eas` is probably
+already installed and logged in. Prerequisites: Node (verified here with
+v24.22.1 / npm 10.9.4 — check `node --version` first; the test script
+needs a Node with TypeScript type-stripping, i.e. recent v22+/v24) and
+network access for `npm install`, which recreates `node_modules` from
+`package-lock.json` (the zip deliberately excludes it). `eas-cli` is run
+via `npx`, so no global install is assumed. These steps are untested on
+a fresh Mac — they mirror the proven neti-app flow. Detailed version:
+
+1. **Get the code onto the Mac.** Copy the `heli-tach/app` folder over
+   (however Marge sends it — zip, AirDrop, git). You do not need the
+   `node_modules` folder inside it; step 3 recreates it.
+
+2. **Open Terminal and go to the folder**, e.g.:
+   ```sh
+   cd ~/Downloads/heli-tach/app
+   ```
+   (adjust the path to wherever you put it)
+
+3. **Install dependencies:**
+   ```sh
+   npm install
+   ```
+   Takes a minute or two. Warnings are fine; errors are not — send Marge
+   a screenshot/photo of any error.
+
+4. **(Optional sanity check)** `npm test` — should say 10 pass.
+
+5. **Log in to Expo** (skip if already logged in from neti):
+   ```sh
+   npx eas-cli whoami
+   ```
+   If that says "Not logged in": `npx eas-cli login` and enter your Expo
+   username/password. (Using `npx eas-cli` means you don't need eas
+   installed globally; plain `eas` also works if you installed it before.)
+
+6. **Link this app to an EAS project:**
+   ```sh
+   npx eas-cli init
+   ```
+   It will ask to create a new project named `heli-tach` under your
+   account — say yes. This writes a project ID into `app.json`.
+
+7. **Build the production iOS app on Expo's servers:**
+   ```sh
+   npx eas-cli build --platform ios --profile production
+   ```
+   First time for a new app, it will interactively ask for your Apple ID
+   login (with 2FA code from your phone) and offer to create the bundle
+   ID `com.thekeirs.helitach`, a distribution certificate, and a
+   provisioning profile — **say yes to all of those**. It may also ask
+   about version/build numbers (remote version source): accept the
+   defaults (version 1.0.0, build 1). The build then queues and runs in
+   the cloud, typically 10–30 minutes. You can close the terminal; check
+   progress at expo.dev under your account, or rerun with
+   `npx eas-cli build:list`.
+
+8. **Submit the finished build to Apple/TestFlight:**
+   ```sh
+   npx eas-cli submit --platform ios --profile production --latest
+   ```
+   It will ask for your Apple ID again (possibly an app-specific
+   password — it explains how to make one if needed) and offer to create
+   the App Store Connect app record for "Heli Tach" — say yes. Upload
+   takes a few minutes.
+
+9. **Wait for Apple processing.** Apple emails you when the build is
+   processed and available in TestFlight. This can take 15 minutes to a
+   few hours; it is the step most likely to push "today" into "tonight."
+   A first build for a new app sometimes also needs export-compliance /
+   test-information answers in App Store Connect (appstoreconnect.apple.com
+   → My Apps → Heli Tach → TestFlight). For internal testing with just
+   yourself: add yourself under Internal Testing if you are not already
+   listed, and answer "no" to encryption questions if asked (the app
+   uses no non-exempt encryption; it makes no network calls at all).
+
+10. **Install via the TestFlight app** on your iPhone, open Heli Tach,
+    allow microphone access, tap START on the ground, phone on knee.
+
+If any step errors, copy the exact error text to Marge — EAS errors are
+usually one missing yes/no or an expired Apple session.
+
+### Later iterations
+
+- JS-only changes (estimator tuning, UI): after the first TestFlight
+  build exists, `npx eas-cli update` can push JS updates without a new
+  build **only if** expo-updates is added — it is not in v1, deliberately,
+  to keep the first build simple. Ask Marge to add it once v1 is flying.
+- Any native change (new library, permission, icon): bump `version` in
+  `app.json`, rerun steps 7–8. Build number auto-increments.
+
+## Unverified assumptions (honest list)
+
+- Tail rotor 2379 rpm at 100% is derived, not read from N129ES documents
+  (corroborated by the first flight spectrum, see above).
+- The web/widget version HAS run on the real iPhone in the real R44
+  (2026-12-28, 101.78% vs installed 102%). The Expo app's native audio
+  path has not run on a device yet.
+- expo-audio's `useAudioStream` API was verified against the installed
+  package's TypeScript types (58.0.12) and the JS bundles/typechecks, but
+  the native stream has not run on a device. If it misbehaves, the web
+  version is the fallback and the estimator core is unaffected.
+- Confidence is calibrated on synthetics plus one real governed-RPM
+  spectrum. Spool-up/autorotation behavior is unproven; expect LOW
+  CONFIDENCE there, by design.

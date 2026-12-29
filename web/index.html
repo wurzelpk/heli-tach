@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Heli Tach · R44 (web prototype)</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; background: #000; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: max(16px, env(safe-area-inset-top)) 20px 40px;
+  }
+  h1 { font-size: 22px; letter-spacing: 2px; margin: 8px 0 0; }
+  .warning { color: #ffd60a; font-weight: 700; font-size: 15px; margin-top: 4px; }
+  .percent-row { display: flex; align-items: center; margin-top: 6px; }
+  #percent { font-size: 96px; font-weight: 900; line-height: 1; font-variant-numeric: tabular-nums; color: #8a8a8a; }
+  #percent .unit { font-size: 40px; }
+  .conf { flex: 1; margin-left: 16px; }
+  #conf-label { font-size: 20px; font-weight: 900; letter-spacing: 1px; color: #8a8a8a; }
+  .conf-track { height: 14px; background: #2a2a2a; border-radius: 7px; margin-top: 8px; overflow: hidden; }
+  #conf-fill { height: 14px; width: 0%; background: #8a8a8a; border-radius: 7px; }
+  #conf-text { color: #ccc; font-size: 15px; margin-top: 8px; }
+  .gauge {
+    border-top: 2px solid #333; padding: 8px 0;
+    display: flex; align-items: baseline; justify-content: space-between;
+  }
+  .gauge .label { font-size: 19px; font-weight: 800; letter-spacing: 1px; }
+  .gauge .value { font-size: 62px; font-weight: 900; font-variant-numeric: tabular-nums; color: #8a8a8a; }
+  .gauge .unit { font-size: 22px; color: #aaa; font-weight: 700; }
+  #spectrum { width: 100%; height: 84px; display: block; margin-top: 14px; border-bottom: 2px solid #444; }
+  .caption { color: #aaa; font-size: 13px; margin-top: 6px; }
+  button {
+    font: inherit; border: 0; border-radius: 18px; cursor: pointer;
+  }
+  #toggle {
+    width: 100%; margin-top: 22px; padding: 24px 0;
+    background: #0a7d3b; color: #fff; font-size: 34px; font-weight: 900; letter-spacing: 3px;
+  }
+  #toggle.running { background: #b00020; }
+  #status { color: #eee; font-size: 17px; margin-top: 14px; text-align: center; }
+  .hint { color: #ccc; font-size: 16px; line-height: 1.45; margin-top: 18px; }
+  .row { display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap; }
+  .row button {
+    flex: 1 1 30%; background: #1c1c1e; color: #fff; border: 1px solid #555;
+    border-radius: 14px; padding: 18px 8px; font-size: 17px; font-weight: 700;
+  }
+  .footnote { color: #888; font-size: 13px; line-height: 1.45; margin-top: 18px; }
+</style>
+</head>
+<body>
+<h1>HELI TACH · R44</h1>
+<div class="warning">Experimental backup — not a substitute for the installed tach</div>
+
+<div class="percent-row">
+  <div id="percent">--.-<span class="unit"> %</span></div>
+  <div class="conf">
+    <div id="conf-label">NO READING</div>
+    <div class="conf-track"><div id="conf-fill"></div></div>
+    <div id="conf-text">waiting for sound</div>
+  </div>
+</div>
+
+<div class="gauge"><span class="label">ENGINE</span><span class="value" id="g-engine">----<span class="unit"> rpm</span></span></div>
+<div class="gauge"><span class="label">MAIN ROTOR</span><span class="value" id="g-main">----<span class="unit"> rpm</span></span></div>
+<div class="gauge"><span class="label">TAIL ROTOR</span><span class="value" id="g-tail">----<span class="unit"> rpm</span></span></div>
+
+<canvas id="spectrum" width="900" height="168"></canvas>
+<div class="caption">Spectrum 25–1200 Hz · yellow ticks = engine firing comb · blue = tail blade-pass</div>
+
+<button id="toggle">START</button>
+<div id="status">Tap START on the ground. Then leave it alone.</div>
+
+<p class="hint">
+  On your knee: screen up, bottom-edge microphone unobstructed and not pressed into
+  clothing or leg, phone secured so it cannot slide toward the cyclic. Start it on the
+  ground — no touches needed in flight. Screen stays awake while running.
+</p>
+
+<div class="row">
+  <button id="copy-log-csv">Copy log CSV</button>
+  <button id="copy-log">Copy log JSON</button>
+  <button id="copy-spectrum">Copy spectrum</button>
+</div>
+<p class="footnote" id="meta">
+  All three gauges derive from one fitted %RPM (engine/main/tail are gear-locked).
+  Audio is analyzed on the phone; nothing is recorded or sent anywhere.
+</p>
+
+<script>
+'use strict';
+// ESTIMATOR-BEGIN — mirrored from app/src/estimator.ts; keep in sync.
+const R44 = {
+  name: 'R44',
+  rpmAt100: { engine: 2665, mainRotor: 400, tailRotor: 2379 },
+  // v2 weights tuned 2026-12-28 from the first real in-flight spectrum
+  // (see app/src/estimator.ts for rationale; keep in sync with it).
+  combs: [
+    { label: 'main blade-pass', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
+    { label: 'engine rotation', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
+    { label: 'tail blade-pass', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
+    { label: 'engine firing', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
+  ],
+};
+
+function harmonicWeight(comb, freqHz) {
+  return comb.weight / (1 + Math.pow(freqHz / 320, 1.4));
+}
+
+function buildHarmonics(profile) {
+  const out = [];
+  for (const comb of profile.combs) {
+    for (let k = 1; ; k++) {
+      const f = comb.fundamentalHz * k;
+      if (f > comb.maxHz) break;
+      if (f < 25) continue;
+      out.push({ freqAt100: f, weight: harmonicWeight(comb, f) });
+    }
+  }
+  return out;
+}
+
+function normalizeSpectrum(db, sampleRate, fftSize) {
+  const binHz = sampleRate / fftSize;
+  const out = new Float32Array(db.length);
+  const bands = 28;
+  const fLo = 15;
+  const fHi = Math.min(2000, sampleRate / 2);
+  const centers = [];
+  const medians = [];
+  for (let b = 0; b < bands; b++) {
+    const f0 = fLo * Math.pow(fHi / fLo, b / bands);
+    const f1 = fLo * Math.pow(fHi / fLo, (b + 1) / bands);
+    const i0 = Math.max(1, Math.floor(f0 / binHz));
+    const i1 = Math.min(db.length - 1, Math.ceil(f1 / binHz));
+    if (i1 <= i0) continue;
+    const slice = Array.from(db.subarray(i0, i1)).sort((a, b2) => a - b2);
+    centers.push(Math.sqrt(f0 * f1));
+    medians.push(slice[Math.floor(slice.length / 2)]);
+  }
+  for (let i = 0; i < db.length; i++) {
+    const f = i * binHz;
+    let floor;
+    if (f <= centers[0]) floor = medians[0];
+    else if (f >= centers[centers.length - 1]) floor = medians[medians.length - 1];
+    else {
+      let j = 0;
+      while (j < centers.length - 2 && centers[j + 1] < f) j++;
+      const t = (Math.log(f) - Math.log(centers[j])) /
+        (Math.log(centers[j + 1]) - Math.log(centers[j]));
+      floor = medians[j] * (1 - t) + medians[j + 1] * t;
+    }
+    out[i] = db[i] - floor;
+  }
+  return out;
+}
+
+function valueAt(norm, binHz, freqHz) {
+  const x = freqHz / binHz;
+  const i = Math.floor(x);
+  if (i < 1 || i >= norm.length - 1) return 0;
+  const frac = x - i;
+  const a = norm[i - 1];
+  const b = norm[i] * (1 - frac) + norm[i + 1] * frac;
+  const c = norm[i + 2] !== undefined ? norm[i + 2] : norm[i + 1];
+  return Math.max(b, 0.85 * a, 0.85 * c);
+}
+
+function scorePercent(norm, binHz, harmonics, percent) {
+  let num = 0, den = 0;
+  const scale = percent / 100;
+  for (const h of harmonics) {
+    const f = h.freqAt100 * scale;
+    const v = Math.max(0, Math.min(24, valueAt(norm, binHz, f)));
+    num += h.weight * v;
+    den += h.weight;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+function estimateFromSpectrum(db, sampleRate, fftSize, options) {
+  options = options || {};
+  const profile = R44;
+  const minP = 55, maxP = 115;
+  const binHz = sampleRate / fftSize;
+  const norm = normalizeSpectrum(db, sampleRate, fftSize);
+  const harmonics = buildHarmonics(profile);
+  const prior = (options.previousPercent !== undefined &&
+    (options.previousConfidence || 0) > 0.5) ? options.previousPercent : undefined;
+  const priorBonus = (p) => prior === undefined ? 0 :
+    1.6 * Math.exp(-Math.pow((p - prior) / 1.6, 2));
+
+  const step = 0.1;
+  let bestP = minP, bestScore = -Infinity;
+  const coarse = [];
+  for (let p = minP; p <= maxP + 1e-9; p += step) {
+    const s = scorePercent(norm, binHz, harmonics, p) + priorBonus(p);
+    coarse.push({ p, s });
+    if (s > bestScore) { bestScore = s; bestP = p; }
+  }
+
+  let lo = Math.max(minP, bestP - step);
+  let hi = Math.min(maxP, bestP + step);
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let x1 = hi - invPhi * (hi - lo);
+  let x2 = lo + invPhi * (hi - lo);
+  let f1 = scorePercent(norm, binHz, harmonics, x1);
+  let f2 = scorePercent(norm, binHz, harmonics, x2);
+  for (let iter = 0; iter < 40 && hi - lo > 0.005; iter++) {
+    if (f1 < f2) {
+      lo = x1; x1 = x2; f1 = f2;
+      x2 = lo + invPhi * (hi - lo);
+      f2 = scorePercent(norm, binHz, harmonics, x2);
+    } else {
+      hi = x2; x2 = x1; f2 = f1;
+      x1 = hi - invPhi * (hi - lo);
+      f1 = scorePercent(norm, binHz, harmonics, x1);
+    }
+  }
+  const percent = (lo + hi) / 2;
+  const scoreDb = scorePercent(norm, binHz, harmonics, percent);
+  let runnerUpDb = 0;
+  for (const c of coarse) {
+    if (Math.abs(c.p - percent) >= 2 && c.s > runnerUpDb) runnerUpDb = c.s;
+  }
+  const prominence = 1 - Math.exp(-Math.max(0, scoreDb - 2.5) / 4);
+  const margin = 1 - Math.exp(-Math.max(0, scoreDb - runnerUpDb) / 2);
+  const confidence = Math.max(0, Math.min(1, prominence * (0.35 + 0.65 * margin)));
+  const s = percent / 100;
+  return {
+    percent,
+    engineRpm: profile.rpmAt100.engine * s,
+    mainRotorRpm: profile.rpmAt100.mainRotor * s,
+    tailRotorRpm: profile.rpmAt100.tailRotor * s,
+    confidence, scoreDb, runnerUpDb,
+  };
+}
+// ESTIMATOR-END
+
+const $ = (id) => document.getElementById(id);
+let audioCtx = null, analyser = null, stream = null, timer = null, wakeLock = null;
+let prev = null;
+let lastSpectrum = null; // {sampleRate, fftSize, db:Float32Array}
+const log = [];
+let lastPersistMs = 0;
+
+// When running as an in-chat Muse widget, persist the log through the
+// widget state bridge (throttled) so Marge can read it back even if the
+// clipboard path fails. Blob-anchor downloads are silently swallowed by
+// the widget webview, so Copy buttons are the primary export path.
+// Every bridge call is guarded: in plain Safari there is no bridge.
+function persistLog(force) {
+  const now = Date.now();
+  if (!force && now - lastPersistMs < 5000) return;
+  lastPersistMs = now;
+  try {
+    const bridge = window.hatchWidget;
+    if (!bridge || typeof bridge.setState !== 'function') return;
+    const result = bridge.setState({
+      log: log,
+      lastEstimate: prev,
+      updatedAt: new Date().toISOString(),
+    });
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch (e) { /* bridge unavailable — clipboard copy still works */ }
+}
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+  } catch (e) { /* not fatal */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && timer) requestWakeLock();
+});
+
+function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
+
+function render(est) {
+  const pct = est.percent, conf = est.confidence;
+  const color = conf < 0.35 ? '#8a8a8a'
+    : (pct >= 100.5 && pct <= 102.5 && conf > 0.6) ? '#2eff8b' : '#ffd60a';
+  const pctEl = $('percent');
+  pctEl.innerHTML = pct.toFixed(1) + '<span class="unit"> %</span>';
+  pctEl.style.color = color;
+  for (const [id, rpm] of [['g-engine', est.engineRpm], ['g-main', est.mainRotorRpm], ['g-tail', est.tailRotorRpm]]) {
+    const el = $(id);
+    el.innerHTML = fmt(rpm) + '<span class="unit"> rpm</span>';
+    el.style.color = color;
+  }
+  $('conf-label').textContent = conf > 0.65 ? 'LOCKED' : conf > 0.35 ? 'WEAK' : 'LOW CONFIDENCE';
+  $('conf-label').style.color = color;
+  $('conf-fill').style.width = Math.round(conf * 100) + '%';
+  $('conf-fill').style.background = color;
+  $('conf-text').textContent = est.scoreDb.toFixed(1) + ' dB comb fit';
+}
+
+function drawSpectrum(db, sampleRate, fftSize, percent) {
+  const canvas = $('spectrum');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const norm = normalizeSpectrum(db, sampleRate, fftSize);
+  const binHz = sampleRate / fftSize;
+  const fMin = 25, fMax = 1200;
+  const xOf = (f) => (Math.log(f / fMin) / Math.log(fMax / fMin)) * W;
+  ctx.fillStyle = '#5a5a5a';
+  const bars = 90;
+  for (let b = 0; b < bars; b++) {
+    const f0 = fMin * Math.pow(fMax / fMin, b / bars);
+    const f1 = fMin * Math.pow(fMax / fMin, (b + 1) / bars);
+    let peak = 0;
+    for (let i = Math.floor(f0 / binHz); i < Math.ceil(f1 / binHz) && i < norm.length; i++) {
+      if (norm[i] > peak) peak = norm[i];
+    }
+    const h = Math.max(3, Math.min(1, peak / 24) * (H - 30));
+    ctx.fillRect(xOf(f0), H - h, Math.max(2, xOf(f1) - xOf(f0) - 2), h);
+  }
+  if (percent) {
+    for (const comb of R44.combs) {
+      if (comb.label === 'main blade-pass' || comb.label === 'engine rotation') continue;
+      ctx.fillStyle = comb.label === 'engine firing' ? '#ffd60a' : '#32d7ff';
+      for (let k = 1; ; k++) {
+        const f = comb.fundamentalHz * k * (percent / 100);
+        if (f > fMax) break;
+        if (f < fMin) continue;
+        ctx.fillRect(xOf(f) - 2, H - 26, 4, 26);
+      }
+    }
+  }
+}
+
+function tick() {
+  const db = new Float32Array(analyser.frequencyBinCount);
+  analyser.getFloatFrequencyData(db);
+  lastSpectrum = { sampleRate: audioCtx.sampleRate, fftSize: analyser.fftSize, db };
+  const est = estimateFromSpectrum(db, audioCtx.sampleRate, analyser.fftSize, {
+    previousPercent: prev ? prev.percent : undefined,
+    previousConfidence: prev ? prev.confidence : undefined,
+  });
+  prev = est;
+  render(est);
+  drawSpectrum(db, audioCtx.sampleRate, analyser.fftSize, est.percent);
+  if (log.length < 40000) {
+    log.push({
+      t: new Date().toISOString(),
+      percent: +est.percent.toFixed(2),
+      engine: Math.round(est.engineRpm),
+      main: Math.round(est.mainRotorRpm),
+      tail: Math.round(est.tailRotorRpm),
+      confidence: +est.confidence.toFixed(2),
+      scoreDb: +est.scoreDb.toFixed(1),
+    });
+  }
+  persistLog(false);
+}
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+    });
+  } catch (e) {
+    $('status').textContent = 'Microphone blocked: ' + e.message +
+      ' (needs HTTPS and mic permission in Safari settings)';
+    return;
+  }
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  await audioCtx.resume();
+  const source = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  try { analyser.fftSize = 32768; } catch (e) { analyser.fftSize = 16384; }
+  analyser.smoothingTimeConstant = 0;
+  source.connect(analyser);
+  prev = null;
+  timer = setInterval(tick, 250);
+  requestWakeLock();
+  $('toggle').textContent = 'STOP';
+  $('toggle').classList.add('running');
+  $('status').textContent = 'Listening at ' + audioCtx.sampleRate +
+    ' Hz, FFT ' + analyser.fftSize + '. Leave it alone in flight.';
+}
+
+function stop() {
+  if (timer) clearInterval(timer);
+  timer = null;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (audioCtx) audioCtx.close();
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  $('toggle').textContent = 'START';
+  $('toggle').classList.remove('running');
+  persistLog(true);
+  $('status').textContent = 'Stopped. ' + log.length +
+    ' log entries — tap Copy log CSV below and paste it to Marge.';
+}
+
+$('toggle').addEventListener('click', () => { timer ? stop() : start(); });
+
+function logCsv() {
+  const rows = log.map((e) =>
+    [e.t, e.percent, e.engine, e.main, e.tail, e.confidence, e.scoreDb].join(','));
+  return 'time,percent,engine_rpm,main_rpm,tail_rpm,confidence,score_db\n' + rows.join('\n');
+}
+
+$('copy-log-csv').addEventListener('click', async () => {
+  const csv = logCsv();
+  // Primary path: clipboard. This is the one proven to work in the
+  // in-chat widget (blob downloads there never reach iPhone Downloads).
+  await copyText(csv, 'Log CSV (' + log.length + ' entries)');
+  persistLog(true);
+  // Secondary attempt only: a real download, for plain Safari where
+  // blob-anchor downloads do work. Harmless if the webview swallows it.
+  try {
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'heli-tach-log.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) { /* copy already succeeded or reported its own error */ }
+});
+
+async function copyText(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    $('status').textContent = what + ' copied (' + text.length + ' chars). Paste it to Marge.';
+  } catch (e) {
+    $('status').textContent = 'Copy failed: ' + e.message;
+  }
+}
+
+$('copy-log').addEventListener('click', () =>
+  copyText(JSON.stringify(log), 'Log JSON (' + log.length + ' entries)'));
+
+$('copy-spectrum').addEventListener('click', () => {
+  if (!lastSpectrum) { $('status').textContent = 'No spectrum yet — start first.'; return; }
+  const binHz = lastSpectrum.sampleRate / lastSpectrum.fftSize;
+  const points = [];
+  for (let i = 1; i < lastSpectrum.db.length; i++) {
+    const f = i * binHz;
+    if (f >= 10 && f <= 1500) {
+      points.push([Math.round(f * 10) / 10, Math.round(lastSpectrum.db[i] * 10) / 10]);
+    }
+  }
+  copyText(JSON.stringify({
+    capturedAt: new Date().toISOString(),
+    sampleRate: lastSpectrum.sampleRate,
+    fftSize: lastSpectrum.fftSize,
+    estimate: prev,
+    spectrumHzDb: points,
+  }), 'Spectrum snapshot');
+});
+</script>
+</body>
+</html>
