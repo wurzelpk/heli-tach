@@ -71,3 +71,12 @@
 - The slow 101.7→102.0 drift is presumably real governor behavior
   (fuel burn / density / collective), not estimator drift — worth
   comparing against installed tach on a future flight.
+- Governor override dip ~11:44:35–11:45:00: wurzel confirmed he
+  intentionally overrode the governor down to ~98%. The estimator did
+  not cleanly track 98% — confidence collapsed (mean ~0.35 → ~0.11,
+  confident fraction 60–80% → 5–15%) and estimates scattered low,
+  producing the attenuated dip in the rolling median. Likely causes:
+  2 s FFT window smearing the transition, continuity prior anchored at
+  101.8%, and changed engine harmonics under manual throttle.
+  V3 test case: deliberate override on a future flight with spectrum
+  snapshots during the dip.
