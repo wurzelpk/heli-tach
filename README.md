@@ -59,9 +59,45 @@ fits that single number to the microphone spectrum:
 
 Caveats built into that design: during start/clutch engagement and
 autorotation the engine and rotor decouple, so a single-percent fit is not
-valid then — expect LOW CONFIDENCE or a compromise reading. The confidence
-label (LOCKED / WEAK / LOW CONFIDENCE) is part of the instrument; a grey
-reading is the app saying "don't trust me right now."
+valid then. The confidence label (LOCKED / WEAK / LOW CONFIDENCE) is part
+of the instrument; a grey reading is the app saying "don't trust me right
+now."
+
+### v3: split engine/rotor fit (autorotation)
+
+Estimator v3 (2026-12-28) additionally fits rotor % and engine %
+separately — rotor from the main + tail blade-pass combs, engine from the
+rotation + firing combs — and decides married-vs-split from the data:
+
+- Candidate peaks are taken from each subsystem's score curve (several,
+  not just the winner: each curve contains alias peaks where its combs
+  land on the other system's peaks, e.g. an engine fit at
+  0.595 × rotor% puts the firing comb exactly on the tail comb).
+- Candidate pairs are scored jointly with "explaining away": a harmonic
+  that coincides with a harmonic of the other system is discounted
+  (weighted by relative harmonic weight), so an alias fit that merely
+  re-explains the other system's peaks gains ~nothing. Subsystem scores
+  are log-compressed; hard clipping saturates on clean spectra and lets
+  aliases win.
+- Split is declared only when the fits diverge by >3 points AND the
+  joint score beats the married point by a material margin AND each
+  subsystem explains something real. Otherwise the married fit is
+  reported, unchanged from v2.
+- The big number is always **rotor %**. When split, a yellow
+  `SPLIT · E …% · R …%` banner shows both, the engine gauge turns
+  yellow, and log entries gain `rotorPercent` / `enginePercent` /
+  `split` fields (CSV header updated; old fields kept).
+
+**Status: synthetic-validated only.** Synthetic autorotations
+(rotor 102/engine 70, 95/65, 108/75, plus knee-damped and quiet-engine
+variants) recover rotor within ~0.03 points and engine within ~0.01 —
+but synthetic combs are far cleaner than a real cabin in autorotation,
+where the idling engine is quieter, rotor/airflow noise is different,
+and RPM is moving during entry/flare. Real autorotation data (log +
+spectrum snapshots mid-auto) is still needed before trusting the split
+reading. Known degenerate case: rotor 100% / engine 60% puts the firing
+comb almost exactly on the tail comb; the split may not be declared
+there, though rotor still reads correctly.
 
 ### Constants and their provenance
 
@@ -76,7 +112,7 @@ reading is the app saying "don't trust me right now."
 
 ## Tests
 
-In `app/`: `npm test` (10 tests, all passing) and `npm run typecheck`.
+In `app/`: `npm test` (19 tests, all passing) and `npm run typecheck`.
 Verified with Node v24.22.1 / npm 10.9.4.
 
 Synthetic cabin audio (harmonic combs + broadband noise) at 70%, 90%,
@@ -98,9 +134,17 @@ discarding the weak combs entirely, and synthetic amplitudes in the
 tests are fixed independently of estimator weights so tuning cannot
 move the goalposts.
 
-What tests still cannot tell us: behavior at other RPMs (spool-up,
-autorotation, decoupling), other placements, and the Expo native
-audio stream on a real device.
+v3 added 9 tests: three synthetic autorotation splits (rotor within
+0.5 points, engine within 1.0 asserted; actual errors ≤0.03), split
+under knee damping and with a quiet (×0.4) idling engine, married
+101.8/72/98% not declaring split, the degenerate rotor-100/engine-60
+case still reading rotor correctly, and the real fixture asserting
+married. The web mirror was verified in Node against the fixture and
+synthetic splits — identical output to the TypeScript estimator.
+
+What tests still cannot tell us: real autorotation acoustics (see v3
+status above), spool-up/clutch transients, other placements, and the
+Expo native audio stream on a real device.
 
 ## Using the web version (in-chat widget)
 
@@ -154,7 +198,7 @@ a fresh Mac — they mirror the proven neti-app flow. Detailed version:
    Takes a minute or two. Warnings are fine; errors are not — send Marge
    a screenshot/photo of any error.
 
-4. **(Optional sanity check)** `npm test` — should say 10 pass.
+4. **(Optional sanity check)** `npm test` — should say 19 pass.
 
 5. **Log in to Expo** (skip if already logged in from neti):
    ```sh
@@ -231,5 +275,5 @@ usually one missing yes/no or an expired Apple session.
   the native stream has not run on a device. If it misbehaves, the web
   version is the fallback and the estimator core is unaffected.
 - Confidence is calibrated on synthetics plus one real governed-RPM
-  spectrum. Spool-up/autorotation behavior is unproven; expect LOW
-  CONFIDENCE there, by design.
+  spectrum. The v3 split fit is synthetic-validated only; real
+  autorotation behavior is unproven until flight data says otherwise.

@@ -46,6 +46,11 @@
     border-radius: 14px; padding: 18px 8px; font-size: 17px; font-weight: 700;
   }
   .footnote { color: #888; font-size: 13px; line-height: 1.45; margin-top: 18px; }
+  #split-banner {
+    display: none; background: #ffd60a; color: #000; font-size: 26px;
+    font-weight: 900; letter-spacing: 1px; text-align: center;
+    padding: 10px 0; border-radius: 12px; margin-top: 8px;
+  }
 </style>
 </head>
 <body>
@@ -61,7 +66,9 @@
   </div>
 </div>
 
-<div class="gauge"><span class="label">ENGINE</span><span class="value" id="g-engine">----<span class="unit"> rpm</span></span></div>
+<div id="split-banner"></div>
+
+<div class="gauge"><span class="label" id="g-engine-label">ENGINE</span><span class="value" id="g-engine">----<span class="unit"> rpm</span></span></div>
 <div class="gauge"><span class="label">MAIN ROTOR</span><span class="value" id="g-main">----<span class="unit"> rpm</span></span></div>
 <div class="gauge"><span class="label">TAIL ROTOR</span><span class="value" id="g-tail">----<span class="unit"> rpm</span></span></div>
 
@@ -83,8 +90,9 @@
   <button id="copy-spectrum">Copy spectrum</button>
 </div>
 <p class="footnote" id="meta">
-  All three gauges derive from one fitted %RPM (engine/main/tail are gear-locked).
-  Audio is analyzed on the phone; nothing is recorded or sent anywhere.
+  Big number is rotor %RPM. Engine and rotor are fitted separately, so an
+  autorotation split shows both (SPLIT banner). Audio is analyzed on the
+  phone; nothing is recorded or sent anywhere.
 </p>
 
 <script>
@@ -95,11 +103,12 @@ const R44 = {
   rpmAt100: { engine: 2665, mainRotor: 400, tailRotor: 2379 },
   // v2 weights tuned 2026-12-28 from the first real in-flight spectrum
   // (see app/src/estimator.ts for rationale; keep in sync with it).
+  // v3: each comb tagged rotor/engine for the split (autorotation) fit.
   combs: [
-    { label: 'main blade-pass', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
-    { label: 'engine rotation', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
-    { label: 'tail blade-pass', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
-    { label: 'engine firing', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
+    { label: 'main blade-pass', system: 'rotor', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
+    { label: 'engine rotation', system: 'engine', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
+    { label: 'tail blade-pass', system: 'rotor', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
+    { label: 'engine firing', system: 'engine', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
   ],
 };
 
@@ -107,9 +116,10 @@ function harmonicWeight(comb, freqHz) {
   return comb.weight / (1 + Math.pow(freqHz / 320, 1.4));
 }
 
-function buildHarmonics(profile) {
+function buildHarmonics(profile, system) {
   const out = [];
   for (const comb of profile.combs) {
+    if (system !== undefined && comb.system !== system) continue;
     for (let k = 1; ; k++) {
       const f = comb.fundamentalHz * k;
       if (f > comb.maxHz) break;
@@ -166,73 +176,238 @@ function valueAt(norm, binHz, freqHz) {
   return Math.max(b, 0.85 * a, 0.85 * c);
 }
 
-function scorePercent(norm, binHz, harmonics, percent) {
+function scorePercent(norm, binHz, harmonics, percent, compressed) {
   let num = 0, den = 0;
   const scale = percent / 100;
   for (const h of harmonics) {
     const f = h.freqAt100 * scale;
-    const v = Math.max(0, Math.min(24, valueAt(norm, binHz, f)));
+    const raw = valueAt(norm, binHz, f);
+    // Compressed variant (split fit only): log-compress instead of hard
+    // clipping, which saturates on clean spectra and lets aliases win.
+    // Married fit keeps the v2 hard clip. See estimator.ts.
+    const v = compressed
+      ? 8 * Math.log(1 + Math.max(0, raw) / 8)
+      : Math.max(0, Math.min(24, raw));
     num += h.weight * v;
     den += h.weight;
   }
   return den > 0 ? num / den : 0;
 }
 
-function estimateFromSpectrum(db, sampleRate, fftSize, options) {
-  options = options || {};
-  const profile = R44;
-  const minP = 55, maxP = 115;
-  const binHz = sampleRate / fftSize;
-  const norm = normalizeSpectrum(db, sampleRate, fftSize);
-  const harmonics = buildHarmonics(profile);
-  const prior = (options.previousPercent !== undefined &&
-    (options.previousConfidence || 0) > 0.5) ? options.previousPercent : undefined;
-  const priorBonus = (p) => prior === undefined ? 0 :
-    1.6 * Math.exp(-Math.pow((p - prior) / 1.6, 2));
-
-  const step = 0.1;
-  let bestP = minP, bestScore = -Infinity;
-  const coarse = [];
-  for (let p = minP; p <= maxP + 1e-9; p += step) {
-    const s = scorePercent(norm, binHz, harmonics, p) + priorBonus(p);
-    coarse.push({ p, s });
-    if (s > bestScore) { bestScore = s; bestP = p; }
+function coarseCurve(norm, binHz, harmonics, minP, maxP, compressed) {
+  const out = [];
+  for (let p = minP; p <= maxP + 1e-9; p += 0.1) {
+    out.push({ p, s: scorePercent(norm, binHz, harmonics, p, compressed) });
   }
+  return out;
+}
 
-  let lo = Math.max(minP, bestP - step);
-  let hi = Math.min(maxP, bestP + step);
+function refinePercent(scoreFn, center, minP, maxP) {
+  let lo = Math.max(minP, center - 0.1);
+  let hi = Math.min(maxP, center + 0.1);
   const invPhi = (Math.sqrt(5) - 1) / 2;
   let x1 = hi - invPhi * (hi - lo);
   let x2 = lo + invPhi * (hi - lo);
-  let f1 = scorePercent(norm, binHz, harmonics, x1);
-  let f2 = scorePercent(norm, binHz, harmonics, x2);
+  let f1 = scoreFn(x1);
+  let f2 = scoreFn(x2);
   for (let iter = 0; iter < 40 && hi - lo > 0.005; iter++) {
     if (f1 < f2) {
       lo = x1; x1 = x2; f1 = f2;
       x2 = lo + invPhi * (hi - lo);
-      f2 = scorePercent(norm, binHz, harmonics, x2);
+      f2 = scoreFn(x2);
     } else {
       hi = x2; x2 = x1; f2 = f1;
       x1 = hi - invPhi * (hi - lo);
-      f1 = scorePercent(norm, binHz, harmonics, x1);
+      f1 = scoreFn(x1);
     }
   }
-  const percent = (lo + hi) / 2;
-  const scoreDb = scorePercent(norm, binHz, harmonics, percent);
-  let runnerUpDb = 0;
-  for (const c of coarse) {
-    if (Math.abs(c.p - percent) >= 2 && c.s > runnerUpDb) runnerUpDb = c.s;
+  return (lo + hi) / 2;
+}
+
+function candidatePeaks(curve, maxCount) {
+  const maxima = [];
+  for (let i = 0; i < curve.length; i++) {
+    const prevS = i > 0 ? curve[i - 1].s : -Infinity;
+    const nextS = i < curve.length - 1 ? curve[i + 1].s : -Infinity;
+    if (curve[i].s >= prevS && curve[i].s >= nextS) maxima.push(curve[i]);
   }
+  maxima.sort((a, b) => b.s - a.s);
+  const out = [];
+  for (const m of maxima) {
+    if (out.every((p) => Math.abs(p - m.p) >= 2.5)) out.push(m.p);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function fitConfidence(scoreDb, runnerUpDb) {
   const prominence = 1 - Math.exp(-Math.max(0, scoreDb - 2.5) / 4);
   const margin = 1 - Math.exp(-Math.max(0, scoreDb - runnerUpDb) / 2);
-  const confidence = Math.max(0, Math.min(1, prominence * (0.35 + 0.65 * margin)));
-  const s = percent / 100;
+  return Math.max(0, Math.min(1, prominence * (0.35 + 0.65 * margin)));
+}
+
+function runnerUp(curve, percent) {
+  let best = 0;
+  for (const c of curve) {
+    if (Math.abs(c.p - percent) >= 2 && c.s > best) best = c.s;
+  }
+  return best;
+}
+
+// Joint rotor+engine score with explaining-away: a harmonic's
+// contribution is discounted by other-system harmonics at nearly the
+// same frequency, weighted by relative harmonic weight, so alias fits
+// that merely re-explain the other system's peaks gain ~nothing.
+// Full rationale in app/src/estimator.ts.
+function makeJointScorer(norm, binHz, rotorHarmonics, engineHarmonics) {
+  const totalWeight =
+    rotorHarmonics.reduce((a, h) => a + h.weight, 0) +
+    engineHarmonics.reduce((a, h) => a + h.weight, 0);
+  const pairLog = [];
+  for (const rh of rotorHarmonics) {
+    for (const eh of engineHarmonics) {
+      pairLog.push(Math.log(rh.freqAt100 / eh.freqAt100));
+    }
+  }
+  const nE = engineHarmonics.length;
+  const overlap = (logRatio) =>
+    Math.abs(logRatio) < 0.06 ? Math.exp(-Math.pow(logRatio / 0.014, 2)) : 0;
   return {
-    percent,
-    engineRpm: profile.rpmAt100.engine * s,
-    mainRotorRpm: profile.rpmAt100.mainRotor * s,
-    tailRotorRpm: profile.rpmAt100.tailRotor * s,
-    confidence, scoreDb, runnerUpDb,
+    score(rotorPercent, enginePercent) {
+      const delta = Math.log(rotorPercent / enginePercent);
+      const rotorOverlap = new Float64Array(rotorHarmonics.length);
+      const engineOverlap = new Float64Array(nE);
+      for (let i = 0; i < rotorHarmonics.length; i++) {
+        for (let j = 0; j < nE; j++) {
+          const o = overlap(pairLog[i * nE + j] + delta);
+          if (o === 0) continue;
+          rotorOverlap[i] += (o * engineHarmonics[j].weight) / rotorHarmonics[i].weight;
+          engineOverlap[j] += (o * rotorHarmonics[i].weight) / engineHarmonics[j].weight;
+        }
+      }
+      let num = 0;
+      const add = (harmonics, percent, overlaps) => {
+        const scale = percent / 100;
+        for (let i = 0; i < harmonics.length; i++) {
+          const v = 8 * Math.log(
+            1 + Math.max(0, valueAt(norm, binHz, harmonics[i].freqAt100 * scale)) / 8);
+          num += (harmonics[i].weight * v) / (1 + overlaps[i]);
+        }
+      };
+      add(rotorHarmonics, rotorPercent, rotorOverlap);
+      add(engineHarmonics, enginePercent, engineOverlap);
+      return totalWeight > 0 ? num / totalWeight : 0;
+    },
+  };
+}
+
+function estimateFromSpectrum(db, sampleRate, fftSize, options) {
+  options = options || {};
+  const profile = R44;
+  const minP = 55, maxP = 115;
+  const engineMinP = Math.min(minP, 45);
+  const binHz = sampleRate / fftSize;
+  const norm = normalizeSpectrum(db, sampleRate, fftSize);
+  const harmonics = buildHarmonics(profile);
+  const rotorHarmonics = buildHarmonics(profile, 'rotor');
+  const engineHarmonics = buildHarmonics(profile, 'engine');
+
+  // Married fit: exactly the v2 algorithm.
+  const prior = (options.previousPercent !== undefined &&
+    (options.previousConfidence || 0) > 0.5) ? options.previousPercent : undefined;
+  const priorBonus = (p) => prior === undefined ? 0 :
+    1.6 * Math.exp(-Math.pow((p - prior) / 1.6, 2));
+  const marriedCurveRaw = coarseCurve(norm, binHz, harmonics, minP, maxP, false);
+  let marriedCoarseP = minP, marriedCoarseScore = -Infinity;
+  for (const c of marriedCurveRaw) {
+    const s = c.s + priorBonus(c.p);
+    if (s > marriedCoarseScore) { marriedCoarseScore = s; marriedCoarseP = c.p; }
+  }
+  const marriedPercent = refinePercent(
+    (p) => scorePercent(norm, binHz, harmonics, p, false),
+    marriedCoarseP, minP, maxP);
+  const marriedScoreDb = scorePercent(norm, binHz, harmonics, marriedPercent, false);
+  const marriedRunnerUpDb = runnerUp(marriedCurveRaw, marriedPercent);
+  const marriedConfidence = fitConfidence(marriedScoreDb, marriedRunnerUpDb);
+
+  // Split fit: candidate peaks per subsystem, joint explaining-away
+  // scoring, alternating refinement. See estimator.ts for rationale.
+  const rotorCurve = coarseCurve(norm, binHz, rotorHarmonics, minP, maxP, true);
+  const engineCurve = coarseCurve(norm, binHz, engineHarmonics, engineMinP, maxP, true);
+  const rotorCandidates = candidatePeaks(rotorCurve, 6);
+  const engineCandidates = candidatePeaks(engineCurve, 6);
+  if (!rotorCandidates.some((p) => Math.abs(p - marriedPercent) < 2.5)) {
+    rotorCandidates.push(marriedPercent);
+  }
+  if (!engineCandidates.some((p) => Math.abs(p - marriedPercent) < 2.5)) {
+    engineCandidates.push(marriedPercent);
+  }
+  const joint = makeJointScorer(norm, binHz, rotorHarmonics, engineHarmonics);
+  const prevRotor = options.previousRotorPercent !== undefined
+    ? options.previousRotorPercent : options.previousPercent;
+  const prevEngine = options.previousEnginePercent !== undefined
+    ? options.previousEnginePercent : options.previousPercent;
+  const pairPrior = (r, e) => {
+    if ((options.previousConfidence || 0) <= 0.5) return 0;
+    let bonus = 0;
+    if (prevRotor !== undefined) bonus += 0.125 * Math.exp(-Math.pow((r - prevRotor) / 3, 2));
+    if (prevEngine !== undefined) bonus += 0.125 * Math.exp(-Math.pow((e - prevEngine) / 3, 2));
+    return bonus;
+  };
+  const objective = (r, e) =>
+    joint.score(r, e) +
+    0.25 * (scorePercent(norm, binHz, rotorHarmonics, r, true) +
+      scorePercent(norm, binHz, engineHarmonics, e, true)) / 2;
+
+  let bestR = marriedPercent, bestE = marriedPercent, bestObjective = -Infinity;
+  for (const r of rotorCandidates) {
+    for (const e of engineCandidates) {
+      const s = objective(r, e) + pairPrior(r, e);
+      if (s > bestObjective) { bestObjective = s; bestR = r; bestE = e; }
+    }
+  }
+  for (let round = 0; round < 2; round++) {
+    bestR = refinePercent((r) => objective(r, bestE), bestR, minP, maxP);
+    bestE = refinePercent((e) => objective(bestR, e), bestE, engineMinP, maxP);
+  }
+  const splitJointScore = joint.score(bestR, bestE);
+  const marriedJointScore = joint.score(marriedPercent, marriedPercent);
+  const rotorScoreDb = scorePercent(norm, binHz, rotorHarmonics, bestR, true);
+  const engineScoreDb = scorePercent(norm, binHz, engineHarmonics, bestE, true);
+  const rotorConfidence = fitConfidence(rotorScoreDb, runnerUp(rotorCurve, bestR));
+  const engineConfidence = fitConfidence(engineScoreDb, runnerUp(engineCurve, bestE));
+
+  const split =
+    Math.abs(bestR - bestE) > 3 &&
+    splitJointScore > marriedJointScore + 0.9 &&
+    rotorScoreDb > 5 &&
+    engineScoreDb > 5;
+
+  const rotorPercent = split ? bestR : marriedPercent;
+  const enginePercent = split ? bestE : marriedPercent;
+  const confidence = split
+    ? 0.65 * rotorConfidence + 0.35 * engineConfidence
+    : marriedConfidence;
+  return {
+    percent: rotorPercent,
+    rotorPercent,
+    enginePercent,
+    split,
+    marriedPercent,
+    rotorFitPercent: bestR,
+    engineFitPercent: bestE,
+    rotorConfidence,
+    engineConfidence,
+    engineRpm: profile.rpmAt100.engine * (enginePercent / 100),
+    mainRotorRpm: profile.rpmAt100.mainRotor * (rotorPercent / 100),
+    tailRotorRpm: profile.rpmAt100.tailRotor * (rotorPercent / 100),
+    confidence,
+    scoreDb: split ? rotorScoreDb : marriedScoreDb,
+    runnerUpDb: split ? runnerUp(rotorCurve, bestR) : marriedRunnerUpDb,
+    splitJointScoreDb: splitJointScore,
+    marriedJointScoreDb: marriedJointScore,
+    rotorScoreDb,
+    engineScoreDb,
   };
 }
 // ESTIMATOR-END
@@ -288,6 +463,16 @@ function render(est) {
     el.innerHTML = fmt(rpm) + '<span class="unit"> rpm</span>';
     el.style.color = color;
   }
+  const banner = $('split-banner');
+  if (est.split) {
+    banner.style.display = 'block';
+    banner.textContent = 'SPLIT · E ' + est.enginePercent.toFixed(1) +
+      '% · R ' + est.rotorPercent.toFixed(1) + '%';
+    $('g-engine').style.color = '#ffd60a';
+  } else {
+    banner.style.display = 'none';
+  }
+  $('g-engine-label').textContent = 'ENGINE ' + est.enginePercent.toFixed(1) + '%';
   $('conf-label').textContent = conf > 0.65 ? 'LOCKED' : conf > 0.35 ? 'WEAK' : 'LOW CONFIDENCE';
   $('conf-label').style.color = color;
   $('conf-fill').style.width = Math.round(conf * 100) + '%';
@@ -295,7 +480,7 @@ function render(est) {
   $('conf-text').textContent = est.scoreDb.toFixed(1) + ' dB comb fit';
 }
 
-function drawSpectrum(db, sampleRate, fftSize, percent) {
+function drawSpectrum(db, sampleRate, fftSize, rotorPercent, enginePercent) {
   const canvas = $('spectrum');
   const ctx = canvas.getContext('2d');
   const W = canvas.width, H = canvas.height;
@@ -316,12 +501,13 @@ function drawSpectrum(db, sampleRate, fftSize, percent) {
     const h = Math.max(3, Math.min(1, peak / 24) * (H - 30));
     ctx.fillRect(xOf(f0), H - h, Math.max(2, xOf(f1) - xOf(f0) - 2), h);
   }
-  if (percent) {
+  if (rotorPercent) {
     for (const comb of R44.combs) {
       if (comb.label === 'main blade-pass' || comb.label === 'engine rotation') continue;
       ctx.fillStyle = comb.label === 'engine firing' ? '#ffd60a' : '#32d7ff';
+      const combPct = comb.system === 'rotor' ? rotorPercent : enginePercent;
       for (let k = 1; ; k++) {
-        const f = comb.fundamentalHz * k * (percent / 100);
+        const f = comb.fundamentalHz * k * (combPct / 100);
         if (f > fMax) break;
         if (f < fMin) continue;
         ctx.fillRect(xOf(f) - 2, H - 26, 4, 26);
@@ -337,14 +523,19 @@ function tick() {
   const est = estimateFromSpectrum(db, audioCtx.sampleRate, analyser.fftSize, {
     previousPercent: prev ? prev.percent : undefined,
     previousConfidence: prev ? prev.confidence : undefined,
+    previousRotorPercent: prev ? prev.rotorPercent : undefined,
+    previousEnginePercent: prev ? prev.enginePercent : undefined,
   });
   prev = est;
   render(est);
-  drawSpectrum(db, audioCtx.sampleRate, analyser.fftSize, est.percent);
+  drawSpectrum(db, audioCtx.sampleRate, analyser.fftSize, est.rotorPercent, est.enginePercent);
   if (log.length < 40000) {
     log.push({
       t: new Date().toISOString(),
       percent: +est.percent.toFixed(2),
+      rotorPercent: +est.rotorPercent.toFixed(2),
+      enginePercent: +est.enginePercent.toFixed(2),
+      split: est.split,
       engine: Math.round(est.engineRpm),
       main: Math.round(est.mainRotorRpm),
       tail: Math.round(est.tailRotorRpm),
@@ -403,8 +594,10 @@ $('toggle').addEventListener('click', () => { timer ? stop() : start(); });
 
 function logCsv() {
   const rows = log.map((e) =>
-    [e.t, e.percent, e.engine, e.main, e.tail, e.confidence, e.scoreDb].join(','));
-  return 'time,percent,engine_rpm,main_rpm,tail_rpm,confidence,score_db\n' + rows.join('\n');
+    [e.t, e.percent, e.rotorPercent, e.enginePercent, e.split ? 1 : 0,
+     e.engine, e.main, e.tail, e.confidence, e.scoreDb].join(','));
+  return 'time,percent,rotor_percent,engine_percent,split,engine_rpm,main_rpm,tail_rpm,confidence,score_db\n' +
+    rows.join('\n');
 }
 
 $('copy-log-csv').addEventListener('click', async () => {

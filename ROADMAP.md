@@ -8,6 +8,16 @@ In autorotation the engine and rotor decouple, so the current
 single-fitted-% estimator is invalid. Rotor RPM is the one that matters
 most; engine RPM second.
 
+**Status (2026-12-28): estimator v3 built, synthetic-validated.**
+Separate rotor/engine fits with explaining-away joint scoring and a
+married/split decision (see README "v3" section); SPLIT banner in both
+UIs; log fields added. Synthetic autorotations recover rotor ≤0.03 /
+engine ≤0.01 points. **Still needed: real autorotation flight data**
+(log + spectrum snapshots mid-auto) to validate against real cabin
+acoustics, plus a deliberate governor-override dip spectrum. Known
+degenerate case rotor 100 / engine 60 (firing comb on tail comb):
+split may not declare, rotor still correct.
+
 Design: two-parameter fit.
 - Rotor % from main blade-pass + tail blade-pass combs (tail is strong;
   main is weak/bin-limited).
@@ -50,5 +60,5 @@ Design: two-parameter fit.
   alternative display, not a replacement.
 
 ## Suggested order
-1 (estimator core, needs autorotation data) → 4 (display, needs POH
+1 (estimator core done synthetically; needs real autorotation data) → 4 (display, needs POH
 ranges) → 3 (profile + ranges) → 2 (small, any time after 1).

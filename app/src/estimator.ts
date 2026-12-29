@@ -2,17 +2,18 @@
  * Heli Tach estimator — pure TypeScript, no platform dependencies.
  *
  * Idea: in an R44 with the clutch engaged, engine, main rotor and tail
- * rotor are gear-locked at fixed ratios. So there is only ONE unknown:
- * percent RPM. We fit that single parameter to the microphone spectrum by
- * scoring how well the harmonic combs of all three rotating systems
- * (main-rotor blade-pass, tail-rotor blade-pass, engine firing, engine
- * rotation) line up with peaks in the spectrum, jointly. All three gauges
- * are then derived from the fitted percent.
+ * rotor are gear-locked at fixed ratios, so there is only ONE unknown:
+ * percent RPM (the "married" fit, v1/v2). In autorotation (and during
+ * start / clutch engagement) the engine and rotor decouple: the rotor
+ * keeps turning at ~90-110% driven by airflow while the engine falls to
+ * idle. v3 therefore ALSO fits rotor % and engine % separately
+ * (rotor combs: main + tail blade-pass; engine combs: rotation +
+ * firing) and decides married-vs-split from the data. Rotor % is the
+ * primary reading — in an autorotation it is the one that matters.
  *
  * This is an experimental backup aid only. It is NOT a substitute for the
- * installed tachometer. During start / clutch engagement / autorotation
- * the engine and rotor decouple and a single-percent fit is not valid;
- * expect low confidence then.
+ * installed tachometer. The split fit is synthetic-validated only;
+ * real autorotation acoustics are still unmeasured.
  */
 
 export interface AircraftProfile {
@@ -25,6 +26,9 @@ export interface AircraftProfile {
 
 export interface Comb {
   label: string;
+  /** Which rotating system drives this comb. Rotor and engine decouple
+   *  in autorotation, so v3 fits the two systems separately. */
+  system: 'rotor' | 'engine';
   /** Fundamental frequency in Hz at 100% RPM. */
   fundamentalHz: number;
   /** Relative weight of this comb in the joint score. */
@@ -60,28 +64,64 @@ export const R44: AircraftProfile = {
   combs: [
     // 2-blade main rotor: blade-pass = 2 * 400/60 = 13.333 Hz.
     // Dense comb, and phone mics roll off the fundamental; harmonics carry it.
-    { label: 'main blade-pass', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
+    { label: 'main blade-pass', system: 'rotor', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
     // Engine rotation: 2665/60 = 44.42 Hz.
-    { label: 'engine rotation', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
+    { label: 'engine rotation', system: 'engine', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
     // 2-blade tail rotor: blade-pass = 2 * 2379/60 = 79.3 Hz.
-    { label: 'tail blade-pass', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
+    { label: 'tail blade-pass', system: 'rotor', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
     // IO-540, 6 cylinders, 4-stroke: 3 firings/rev => 3 * 2665/60 = 133.25 Hz.
-    { label: 'engine firing', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
+    { label: 'engine firing', system: 'engine', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
   ],
 };
 
 export interface Estimate {
-  /** Fitted percent RPM (e.g. 101.5). */
+  /**
+   * Primary fitted percent RPM (e.g. 101.5). This is the ROTOR percent:
+   * when married it is the joint married fit; when split it is the
+   * rotor-only fit. Kept as `percent` for backward compatibility.
+   */
   percent: number;
+  /** Reported rotor percent (== percent). Main/tail gauges derive from it. */
+  rotorPercent: number;
+  /** Reported engine percent. Equals rotorPercent when married. */
+  enginePercent: number;
+  /** True when engine and rotor have clearly decoupled (autorotation,
+   *  clutch engagement): |rotor - engine| > 3 points AND the split fit
+   *  explains the spectrum materially better than the married fit.
+   *  3 points is well above fit noise (~0.3) and well below a real
+   *  autorotation split (~30), while a governor dip moves both together. */
+  split: boolean;
+  /** Joint married fit percent, even when split is reported. */
+  marriedPercent: number;
+  /** Raw separate fits before the married/split decision (diagnostics). */
+  rotorFitPercent: number;
+  engineFitPercent: number;
+  /** 0..1 confidence in the rotor fit alone. */
+  rotorConfidence: number;
+  /** 0..1 confidence in the engine fit alone. */
+  engineConfidence: number;
   engineRpm: number;
   mainRotorRpm: number;
   tailRotorRpm: number;
-  /** 0..1. Low means: do not trust the gauges. */
+  /**
+   * 0..1 overall. Low means: do not trust the gauges. When married this
+   * is the v2 joint-fit confidence; when split it weights rotor 0.65 /
+   * engine 0.35 (rotor is the safety-relevant reading).
+   */
   confidence: number;
-  /** Weighted mean dB above the local noise floor at comb harmonics. */
+  /** Weighted mean dB above the local noise floor at comb harmonics.
+   *  Married: joint comb score. Split: rotor-comb score. */
   scoreDb: number;
   /** Best score at least 2 percentage points away from the winner. */
   runnerUpDb: number;
+  /** Diagnostics: explaining-away joint score (log-compressed scale) at
+   *  the best split point vs at the married point. Their difference is
+   *  the split evidence; logged for post-flight tuning. */
+  splitJointScoreDb: number;
+  marriedJointScoreDb: number;
+  /** Log-compressed subsystem comb scores at the separate fits. */
+  rotorScoreDb: number;
+  engineScoreDb: number;
 }
 
 export interface EstimatorOptions {
@@ -92,6 +132,11 @@ export interface EstimatorOptions {
   previousPercent?: number;
   /** Confidence of the previous estimate; prior only applies if locked. */
   previousConfidence?: number;
+  /** Previous rotor/engine percents; default to previousPercent. The
+   *  split-fit prior is deliberately weak (see estimateFromSpectrum):
+   *  a strong prior is what made v1 lose the governor-override dip. */
+  previousRotorPercent?: number;
+  previousEnginePercent?: number;
 }
 
 /**
@@ -108,9 +153,13 @@ interface Harmonic {
   weight: number;
 }
 
-function buildHarmonics(profile: AircraftProfile): Harmonic[] {
+function buildHarmonics(
+  profile: AircraftProfile,
+  system?: 'rotor' | 'engine',
+): Harmonic[] {
   const out: Harmonic[] = [];
   for (const comb of profile.combs) {
+    if (system !== undefined && comb.system !== system) continue;
     for (let k = 1; ; k++) {
       const f = comb.fundamentalHz * k;
       if (f > comb.maxHz) break;
@@ -189,6 +238,7 @@ function scorePercent(
   binHz: number,
   harmonics: Harmonic[],
   percent: number,
+  compressed = false,
 ): number {
   let num = 0;
   let den = 0;
@@ -197,17 +247,211 @@ function scorePercent(
     const f = h.freqAt100 * scale;
     // Clip each harmonic's contribution: one huge peak (e.g. a voice
     // formant or the low-RPM horn) must not dominate the joint fit.
-    const v = Math.max(0, Math.min(24, valueAt(norm, binHz, f)));
+    const raw = valueAt(norm, binHz, f);
+    // Compressed variant (split fit only): log-compress instead of hard
+    // clipping. With a hard 24 dB clip, a clean spectrum saturates —
+    // true and alias comb placements both score ~24 and discrimination
+    // vanishes (observed in synthetic split tests). Log compression
+    // keeps strong-vs-moderate peak ordering. The married fit keeps
+    // the v2 hard clip so its fixture behavior is unchanged.
+    const v = compressed
+      ? 8 * Math.log(1 + Math.max(0, raw) / 8)
+      : Math.max(0, Math.min(24, raw));
     num += h.weight * v;
     den += h.weight;
   }
   return den > 0 ? num / den : 0;
 }
 
+interface CoarsePoint {
+  p: number;
+  s: number;
+}
+
+/** Coarse score curve for one harmonic set over [minP, maxP], 0.1 steps. */
+function coarseCurve(
+  norm: Float32Array,
+  binHz: number,
+  harmonics: Harmonic[],
+  minP: number,
+  maxP: number,
+  compressed = false,
+): CoarsePoint[] {
+  const out: CoarsePoint[] = [];
+  for (let p = minP; p <= maxP + 1e-9; p += 0.1) {
+    out.push({ p, s: scorePercent(norm, binHz, harmonics, p, compressed) });
+  }
+  return out;
+}
+
+/** Golden-section maximization of scoreFn within ±0.1 of center. */
+function refinePercent(
+  scoreFn: (p: number) => number,
+  center: number,
+  minP: number,
+  maxP: number,
+): number {
+  let lo = Math.max(minP, center - 0.1);
+  let hi = Math.min(maxP, center + 0.1);
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let x1 = hi - invPhi * (hi - lo);
+  let x2 = lo + invPhi * (hi - lo);
+  let f1 = scoreFn(x1);
+  let f2 = scoreFn(x2);
+  for (let iter = 0; iter < 40 && hi - lo > 0.005; iter++) {
+    if (f1 < f2) {
+      lo = x1; x1 = x2; f1 = f2;
+      x2 = lo + invPhi * (hi - lo);
+      f2 = scoreFn(x2);
+    } else {
+      hi = x2; x2 = x1; f2 = f1;
+      x1 = hi - invPhi * (hi - lo);
+      f1 = scoreFn(x1);
+    }
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * Candidate percents from a score curve: local maxima, best first,
+ * separated by >= 2.5 points. Keeping several candidates (not just the
+ * winner) is essential for the split fit: each subsystem's 1-D curve
+ * contains alias peaks where its combs land on the OTHER system's peaks
+ * (see jointScore), and the true peak is not always the tallest.
+ */
+function candidatePeaks(curve: CoarsePoint[], maxCount: number): number[] {
+  const maxima: CoarsePoint[] = [];
+  for (let i = 0; i < curve.length; i++) {
+    const prevS = i > 0 ? curve[i - 1].s : -Infinity;
+    const nextS = i < curve.length - 1 ? curve[i + 1].s : -Infinity;
+    if (curve[i].s >= prevS && curve[i].s >= nextS) maxima.push(curve[i]);
+  }
+  maxima.sort((a, b) => b.s - a.s);
+  const out: number[] = [];
+  for (const m of maxima) {
+    if (out.every((p) => Math.abs(p - m.p) >= 2.5)) out.push(m.p);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+/** v2 confidence formula: prominence + margin over far-away runner-up. */
+function fitConfidence(scoreDb: number, runnerUpDb: number): number {
+  const prominence = 1 - Math.exp(-Math.max(0, scoreDb - 2.5) / 4);
+  const margin = 1 - Math.exp(-Math.max(0, scoreDb - runnerUpDb) / 2);
+  return Math.max(0, Math.min(1, prominence * (0.35 + 0.65 * margin)));
+}
+
+function runnerUp(curve: CoarsePoint[], percent: number): number {
+  let best = 0;
+  for (const c of curve) {
+    if (Math.abs(c.p - percent) >= 2 && c.s > best) best = c.s;
+  }
+  return best;
+}
+
+/**
+ * Joint rotor+engine score with "explaining away".
+ *
+ * Why this is needed: the combs alias onto each other. Engine firing
+ * (133.25 Hz at 100%) vs tail blade-pass (79.3 Hz): an engine fit at
+ * e = (79.3/133.25)*k*r puts every firing harmonic exactly on a tail
+ * harmonic (r=102, k=1 => e=60.7, inside the search range). Likewise a
+ * rotor fit at r = (133.25/79.3)*e puts the whole tail comb on the
+ * firing comb (e=65 => r=109.2). A naive sum of the two subsystem
+ * scores rewards those aliases for re-explaining peaks the other
+ * system already explains.
+ *
+ * So here a harmonic's contribution is discounted by how many
+ * harmonics of the OTHER system land at (nearly) the same frequency:
+ * discount = 1 / (1 + sum exp(-(ln(f/f_other)/0.014)^2)). Coincident
+ * peaks are counted roughly once between the two systems, and the
+ * denominator is the FIXED total harmonic weight, so an alias fit that
+ * only re-explains the other system's peaks gains ~nothing over
+ * leaving that system unexplained — while a true second system, whose
+ * peaks are at distinct frequencies, adds its full score. The smooth
+ * Gaussian discount (1.4% width, about a semitone/4) also keeps the
+ * score differentiable enough for golden-section refinement, unlike a
+ * hard clustering threshold.
+ */
+interface JointScorer {
+  score: (rotorPercent: number, enginePercent: number) => number;
+}
+
+function makeJointScorer(
+  norm: Float32Array,
+  binHz: number,
+  rotorHarmonics: Harmonic[],
+  engineHarmonics: Harmonic[],
+): JointScorer {
+  const totalWeight =
+    rotorHarmonics.reduce((a, h) => a + h.weight, 0) +
+    engineHarmonics.reduce((a, h) => a + h.weight, 0);
+  // ln(freqRotor100 / freqEngine100) for every cross pair; at candidate
+  // percents the log ratio shifts by ln(r/e), so overlap checks are cheap.
+  const pairLog: number[] = [];
+  for (const rh of rotorHarmonics) {
+    for (const eh of engineHarmonics) {
+      pairLog.push(Math.log(rh.freqAt100 / eh.freqAt100));
+    }
+  }
+  const nE = engineHarmonics.length;
+  const overlap = (logRatio: number) =>
+    Math.abs(logRatio) < 0.06
+      ? Math.exp(-Math.pow(logRatio / 0.014, 2))
+      : 0;
+
+  return {
+    score(rotorPercent: number, enginePercent: number): number {
+      const delta = Math.log(rotorPercent / enginePercent);
+      // Per-harmonic overlap sums with the other system.
+      const rotorOverlap = new Float64Array(rotorHarmonics.length);
+      const engineOverlap = new Float64Array(nE);
+      for (let i = 0; i < rotorHarmonics.length; i++) {
+        for (let j = 0; j < nE; j++) {
+          const o = overlap(pairLog[i * nE + j] + delta);
+          if (o === 0) continue;
+          // Weight the overlap by relative harmonic weight: a weak
+          // main-blade-pass harmonic (dense comb, low weight) landing
+          // near a strong firing harmonic does not "explain" that
+          // peak, and must not discount it much. Equal-weight
+          // coincidences discount each side by half (peak counted
+          // once); a much weaker coincident harmonic barely discounts
+          // the stronger one.
+          rotorOverlap[i] += (o * engineHarmonics[j].weight) / rotorHarmonics[i].weight;
+          engineOverlap[j] += (o * rotorHarmonics[i].weight) / engineHarmonics[j].weight;
+        }
+      }
+      let num = 0;
+      const add = (harmonics: Harmonic[], percent: number, overlaps: Float64Array) => {
+        const scale = percent / 100;
+        for (let i = 0; i < harmonics.length; i++) {
+          // Log-compressed, matching the subsystem curves (see
+          // scorePercent): hard clipping saturates and aliases win.
+          const v =
+            8 *
+            Math.log(
+              1 +
+                Math.max(0, valueAt(norm, binHz, harmonics[i].freqAt100 * scale)) /
+                  8,
+            );
+          num += (harmonics[i].weight * v) / (1 + overlaps[i]);
+        }
+      };
+      add(rotorHarmonics, rotorPercent, rotorOverlap);
+      add(engineHarmonics, enginePercent, engineOverlap);
+      return totalWeight > 0 ? num / totalWeight : 0;
+    },
+  };
+}
+
 /**
  * Fit percent RPM to a dB magnitude spectrum.
  * `db` is indexed by FFT bin (length fftSize/2, as from AnalyserNode
  * getFloatFrequencyData or from spectrumDbFromPcm below).
+ *
+ * Returns the married fit when engine and rotor agree, and a split
+ * (autorotation) fit when they clearly decouple. See Estimate.
  */
 export function estimateFromSpectrum(
   db: Float32Array,
@@ -218,10 +462,17 @@ export function estimateFromSpectrum(
   const profile = options.profile ?? R44;
   const minP = options.minPercent ?? 55;
   const maxP = options.maxPercent ?? 115;
+  // Engine can idle well below rotor speed in autorotation; search lower.
+  const engineMinP = Math.min(minP, 45);
   const binHz = sampleRate / fftSize;
   const norm = normalizeSpectrum(db, sampleRate, fftSize);
   const harmonics = buildHarmonics(profile);
+  const rotorHarmonics = buildHarmonics(profile, 'rotor');
+  const engineHarmonics = buildHarmonics(profile, 'engine');
 
+  // --- Married fit: exactly the v2 algorithm (all combs, one percent,
+  // continuity prior on the coarse search only, refinement prior-free).
+  // Keeping it byte-for-byte preserves the real-spectrum fixture result.
   const prior =
     options.previousPercent !== undefined &&
     (options.previousConfidence ?? 0) > 0.5
@@ -230,63 +481,145 @@ export function estimateFromSpectrum(
   const priorBonus = (p: number) =>
     prior === undefined ? 0 : 1.6 * Math.exp(-Math.pow((p - prior) / 1.6, 2));
 
-  // Coarse search.
-  const step = 0.1;
-  let bestP = minP;
-  let bestScore = -Infinity;
-  const coarse: { p: number; s: number }[] = [];
-  for (let p = minP; p <= maxP + 1e-9; p += step) {
-    const s = scorePercent(norm, binHz, harmonics, p) + priorBonus(p);
-    coarse.push({ p, s });
-    if (s > bestScore) {
-      bestScore = s;
-      bestP = p;
+  const marriedCurveRaw = coarseCurve(norm, binHz, harmonics, minP, maxP);
+  let marriedCoarseP = minP;
+  let marriedCoarseScore = -Infinity;
+  for (const c of marriedCurveRaw) {
+    const s = c.s + priorBonus(c.p);
+    if (s > marriedCoarseScore) {
+      marriedCoarseScore = s;
+      marriedCoarseP = c.p;
     }
   }
+  const marriedPercent = refinePercent(
+    (p) => scorePercent(norm, binHz, harmonics, p),
+    marriedCoarseP,
+    minP,
+    maxP,
+  );
+  const marriedScoreDb = scorePercent(norm, binHz, harmonics, marriedPercent);
+  const marriedRunnerUpDb = runnerUp(marriedCurveRaw, marriedPercent);
+  const marriedConfidence = fitConfidence(marriedScoreDb, marriedRunnerUpDb);
 
-  // Golden-section refinement on the raw score (no prior, so tracking
-  // cannot bias the reported value) around the coarse winner.
-  let lo = Math.max(minP, bestP - step);
-  let hi = Math.min(maxP, bestP + step);
-  const invPhi = (Math.sqrt(5) - 1) / 2;
-  let x1 = hi - invPhi * (hi - lo);
-  let x2 = lo + invPhi * (hi - lo);
-  let f1 = scorePercent(norm, binHz, harmonics, x1);
-  let f2 = scorePercent(norm, binHz, harmonics, x2);
-  for (let iter = 0; iter < 40 && hi - lo > 0.005; iter++) {
-    if (f1 < f2) {
-      lo = x1; x1 = x2; f1 = f2;
-      x2 = lo + invPhi * (hi - lo);
-      f2 = scorePercent(norm, binHz, harmonics, x2);
-    } else {
-      hi = x2; x2 = x1; f2 = f1;
-      x1 = hi - invPhi * (hi - lo);
-      f1 = scorePercent(norm, binHz, harmonics, x1);
+  // --- Split fit: candidate peaks from each subsystem's raw 1-D curve
+  // (no continuity prior — a prior anchored at governed RPM is exactly
+  // what must not suppress a real split or dip), scored jointly with
+  // explaining-away, then alternating refinement.
+  const rotorCurve = coarseCurve(norm, binHz, rotorHarmonics, minP, maxP, true);
+  const engineCurve = coarseCurve(norm, binHz, engineHarmonics, engineMinP, maxP, true);
+  const rotorCandidates = candidatePeaks(rotorCurve, 6);
+  const engineCandidates = candidatePeaks(engineCurve, 6);
+  if (!rotorCandidates.some((p) => Math.abs(p - marriedPercent) < 2.5)) {
+    rotorCandidates.push(marriedPercent);
+  }
+  if (!engineCandidates.some((p) => Math.abs(p - marriedPercent) < 2.5)) {
+    engineCandidates.push(marriedPercent);
+  }
+
+  const joint = makeJointScorer(norm, binHz, rotorHarmonics, engineHarmonics);
+  // Weak continuity prior for pair selection only (0.25 dB max): breaks
+  // ties toward where we were, cannot hold a fit against real data.
+  const prevRotor = options.previousRotorPercent ?? options.previousPercent;
+  const prevEngine = options.previousEnginePercent ?? options.previousPercent;
+  const pairPrior = (r: number, e: number) => {
+    if ((options.previousConfidence ?? 0) <= 0.5) return 0;
+    let bonus = 0;
+    if (prevRotor !== undefined) {
+      bonus += 0.125 * Math.exp(-Math.pow((r - prevRotor) / 3, 2));
+    }
+    if (prevEngine !== undefined) {
+      bonus += 0.125 * Math.exp(-Math.pow((e - prevEngine) / 3, 2));
+    }
+    return bonus;
+  };
+
+  // Pair-selection objective: explaining-away joint score PLUS a
+  // fraction of the two 1-D subsystem scores. Pure joint score alone
+  // has a failure mode: a rational-ratio alias (e.g. engine fit at
+  // 100% when truth is 75% — every 3rd firing harmonic lands on a real
+  // peak, the rest on dense main-rotor harmonics) can edge out the
+  // truth because it suffers less overlap discount. The 1-D terms
+  // anchor each fit to its own comb's true peak; the joint term still
+  // vetoes pure aliases (tail-comb-as-firing etc.), whose 1-D score is
+  // high but whose joint gain is ~0. The married/split DECISION below
+  // uses the pure joint gain, not this objective.
+  const objective = (r: number, e: number) =>
+    joint.score(r, e) +
+    0.25 *
+      (scorePercent(norm, binHz, rotorHarmonics, r, true) +
+        scorePercent(norm, binHz, engineHarmonics, e, true)) /
+      2;
+
+  let bestR = marriedPercent;
+  let bestE = marriedPercent;
+  let bestObjective = -Infinity;
+  for (const r of rotorCandidates) {
+    for (const e of engineCandidates) {
+      const s = objective(r, e) + pairPrior(r, e);
+      if (s > bestObjective) {
+        bestObjective = s;
+        bestR = r;
+        bestE = e;
+      }
     }
   }
-  const percent = (lo + hi) / 2;
-  const scoreDb = scorePercent(norm, binHz, harmonics, percent);
-
-  let runnerUpDb = 0;
-  for (const c of coarse) {
-    if (Math.abs(c.p - percent) >= 2 && c.s > runnerUpDb) runnerUpDb = c.s;
+  // Alternating refinement on the objective (prior-free).
+  for (let round = 0; round < 2; round++) {
+    bestR = refinePercent((r) => objective(r, bestE), bestR, minP, maxP);
+    bestE = refinePercent((e) => objective(bestR, e), bestE, engineMinP, maxP);
   }
+  const splitJointScore = joint.score(bestR, bestE);
+  const marriedJointScore = joint.score(marriedPercent, marriedPercent);
 
-  // Confidence: absolute peak prominence plus margin over the best
-  // far-away alternative. Pure noise gives scoreDb ~2-4 and no margin.
-  const prominence = 1 - Math.exp(-Math.max(0, scoreDb - 2.5) / 4);
-  const margin = 1 - Math.exp(-Math.max(0, scoreDb - runnerUpDb) / 2);
-  const confidence = Math.max(0, Math.min(1, prominence * (0.35 + 0.65 * margin)));
+  const rotorScoreDb = scorePercent(norm, binHz, rotorHarmonics, bestR, true);
+  const engineScoreDb = scorePercent(norm, binHz, engineHarmonics, bestE, true);
+  const rotorConfidence = fitConfidence(rotorScoreDb, runnerUp(rotorCurve, bestR));
+  const engineConfidence = fitConfidence(engineScoreDb, runnerUp(engineCurve, bestE));
 
-  const s = percent / 100;
+  // Married-vs-split decision. Split requires ALL of:
+  //  - divergence > 3 points (above fit noise, below real splits),
+  //  - joint score gain > 0.9 over the married point (the split must
+  //    explain materially more of the spectrum; alias fits gain ~0 by
+  //    construction of the explaining-away score). Synthetic margins:
+  //    married cases gain <= 0.53, true autorotation splits >= 1.02
+  //    (except the degenerate rotor 100 / engine 60 case, where the
+  //    firing comb sits almost exactly on the tail comb and the split
+  //    is genuinely near-unobservable — rotor still reads correctly
+  //    via the married fit there).
+  //  - each subsystem individually explains something real (> 5 on the
+  //    log-compressed score scale; noise-only sits below that).
+  const split =
+    Math.abs(bestR - bestE) > 3 &&
+    splitJointScore > marriedJointScore + 0.9 &&
+    rotorScoreDb > 5 &&
+    engineScoreDb > 5;
+
+  const rotorPercent = split ? bestR : marriedPercent;
+  const enginePercent = split ? bestE : marriedPercent;
+  const confidence = split
+    ? 0.65 * rotorConfidence + 0.35 * engineConfidence
+    : marriedConfidence;
+
   return {
-    percent,
-    engineRpm: profile.rpmAt100.engine * s,
-    mainRotorRpm: profile.rpmAt100.mainRotor * s,
-    tailRotorRpm: profile.rpmAt100.tailRotor * s,
+    percent: rotorPercent,
+    rotorPercent,
+    enginePercent,
+    split,
+    marriedPercent,
+    rotorFitPercent: bestR,
+    engineFitPercent: bestE,
+    rotorConfidence,
+    engineConfidence,
+    engineRpm: profile.rpmAt100.engine * (enginePercent / 100),
+    mainRotorRpm: profile.rpmAt100.mainRotor * (rotorPercent / 100),
+    tailRotorRpm: profile.rpmAt100.tailRotor * (rotorPercent / 100),
     confidence,
-    scoreDb,
-    runnerUpDb,
+    scoreDb: split ? rotorScoreDb : marriedScoreDb,
+    runnerUpDb: split ? runnerUp(rotorCurve, bestR) : marriedRunnerUpDb,
+    splitJointScoreDb: splitJointScore,
+    marriedJointScoreDb: marriedJointScore,
+    rotorScoreDb,
+    engineScoreDb,
   };
 }
 

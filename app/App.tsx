@@ -31,7 +31,11 @@ const TARGET_RATE = 16000;
 
 interface LogEntry {
   t: string;
+  /** Rotor percent (primary reading; kept as `percent` for compatibility). */
   percent: number;
+  rotorPercent: number;
+  enginePercent: number;
+  split: boolean;
   engine: number;
   main: number;
   tail: number;
@@ -107,6 +111,8 @@ export default function App() {
     const est = estimateFromSpectrum(db, rateRef.current, FFT_SIZE, {
       previousPercent: prevRef.current?.percent,
       previousConfidence: prevRef.current?.confidence,
+      previousRotorPercent: prevRef.current?.rotorPercent,
+      previousEnginePercent: prevRef.current?.enginePercent,
     });
     prevRef.current = est;
     spectrumRef.current = { sampleRate: rateRef.current, db };
@@ -131,6 +137,9 @@ export default function App() {
       logRef.current.push({
         t: new Date().toISOString(),
         percent: est.percent,
+        rotorPercent: est.rotorPercent,
+        enginePercent: est.enginePercent,
+        split: est.split,
         engine: est.engineRpm,
         main: est.mainRotorRpm,
         tail: est.tailRotorRpm,
@@ -178,11 +187,14 @@ export default function App() {
   const shareLog = useCallback(async () => {
     const rows = logRef.current.map(
       (e) =>
-        `${e.t},${e.percent.toFixed(2)},${e.engine.toFixed(0)},${e.main.toFixed(0)},${e.tail.toFixed(0)},${e.confidence.toFixed(2)},${e.scoreDb.toFixed(1)}`,
+        `${e.t},${e.percent.toFixed(2)},${e.rotorPercent.toFixed(2)},${e.enginePercent.toFixed(2)},${e.split ? 1 : 0},${e.engine.toFixed(0)},${e.main.toFixed(0)},${e.tail.toFixed(0)},${e.confidence.toFixed(2)},${e.scoreDb.toFixed(1)}`,
     );
     await Share.share({
       title: 'Heli Tach log',
-      message: ['time,percent,engine_rpm,main_rpm,tail_rpm,confidence,score_db', ...rows].join('\n'),
+      message: [
+        'time,percent,rotor_percent,engine_percent,split,engine_rpm,main_rpm,tail_rpm,confidence,score_db',
+        ...rows,
+      ].join('\n'),
     });
   }, []);
 
@@ -218,13 +230,15 @@ export default function App() {
   const confLabel =
     pct === null ? 'NO READING' : conf > 0.65 ? 'LOCKED' : conf > 0.35 ? 'WEAK' : 'LOW CONFIDENCE';
 
-  // Comb marker positions (log scale 25-1200 Hz) for the fitted percent.
+  // Comb marker positions (log scale 25-1200 Hz): tail comb at rotor %,
+  // engine firing comb at engine % (they separate when split).
   const markers: { left: number; color: string }[] = [];
-  if (pct !== null) {
+  if (pct !== null && estimate) {
     for (const comb of R44.combs) {
       if (comb.label === 'main blade-pass' || comb.label === 'engine rotation') continue;
+      const combPct = comb.system === 'rotor' ? estimate.rotorPercent : estimate.enginePercent;
       for (let k = 1; ; k++) {
-        const f = comb.fundamentalHz * k * (pct / 100);
+        const f = comb.fundamentalHz * k * (combPct / 100);
         if (f > 1200) break;
         if (f < 25) continue;
         markers.push({
@@ -257,7 +271,17 @@ export default function App() {
         </View>
       </View>
 
-      <Gauge label="ENGINE" rpm={estimate?.engineRpm ?? null} color={valueColor} />
+      {estimate?.split ? (
+        <Text style={styles.splitBanner}>
+          SPLIT · E {estimate.enginePercent.toFixed(1)}% · R {estimate.rotorPercent.toFixed(1)}%
+        </Text>
+      ) : null}
+
+      <Gauge
+        label={estimate ? `ENGINE ${estimate.enginePercent.toFixed(1)}%` : 'ENGINE'}
+        rpm={estimate?.engineRpm ?? null}
+        color={estimate?.split ? '#ffd60a' : valueColor}
+      />
       <Gauge label="MAIN ROTOR" rpm={estimate?.mainRotorRpm ?? null} color={valueColor} />
       <Gauge label="TAIL ROTOR" rpm={estimate?.tailRotorRpm ?? null} color={valueColor} />
 
@@ -296,8 +320,9 @@ export default function App() {
         </Pressable>
       </View>
       <Text style={styles.footnote}>
-        All three gauges derive from one fitted %RPM (engine/main/tail are gear-locked).
-        Audio is analyzed on the phone; nothing is recorded or sent anywhere.
+        Big number is rotor %RPM. Engine and rotor are fitted separately, so an
+        autorotation split shows both (SPLIT banner). Audio is analyzed on the phone;
+        nothing is recorded or sent anywhere.
       </Text>
     </ScrollView>
   );
@@ -316,6 +341,18 @@ const styles = StyleSheet.create({
   confTrack: { height: 14, backgroundColor: '#2a2a2a', borderRadius: 7, marginTop: 8, overflow: 'hidden' },
   confFill: { height: 14, borderRadius: 7 },
   confText: { color: '#cccccc', fontSize: 15, marginTop: 8 },
+  splitBanner: {
+    color: '#000000',
+    backgroundColor: '#ffd60a',
+    fontSize: 26,
+    fontWeight: '900',
+    letterSpacing: 1,
+    textAlign: 'center',
+    paddingVertical: 10,
+    borderRadius: 12,
+    marginTop: 8,
+    overflow: 'hidden',
+  },
   gauge: {
     borderTopWidth: 2,
     borderTopColor: '#333333',

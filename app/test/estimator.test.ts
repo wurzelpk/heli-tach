@@ -17,12 +17,26 @@ const SR = 16000;
 const N = 32768;
 
 /**
- * Synthetic cabin audio: sine harmonics of every R44 comb at the given
- * percent, amplitudes decaying with frequency, plus broadband noise.
- * `dampAboveHz`: harmonics above this get strongly attenuated, simulating
- * a phone resting on a knee (clothing/body shadowing eats high harmonics).
+ * Synthetic cabin audio: sine harmonics of every R44 comb, amplitudes
+ * decaying with frequency, plus broadband noise. Rotor combs (main +
+ * tail blade-pass) are generated at `rotorPercent`, engine combs
+ * (rotation + firing) at `enginePercent`, so autorotation splits can
+ * be synthesized. `dampAboveHz`: harmonics above this get strongly
+ * attenuated, simulating a phone resting on a knee (clothing/body
+ * shadowing eats high harmonics). `engineScale`/`rotorScale` attenuate
+ * one system (e.g. a quiet idling engine in autorotation).
  */
-function synthPcm(percent: number, opts: { dampAboveHz?: number; seed?: number; signal?: boolean } = {}) {
+function synthPcm(
+  rotorPercent: number,
+  enginePercent: number = rotorPercent,
+  opts: {
+    dampAboveHz?: number;
+    seed?: number;
+    signal?: boolean;
+    engineScale?: number;
+    rotorScale?: number;
+  } = {},
+) {
   const rand = rng(opts.seed ?? 12345);
   const pcm = new Float32Array(N);
   // Synthetic comb amplitudes are FIXED here, deliberately not read from
@@ -36,11 +50,14 @@ function synthPcm(percent: number, opts: { dampAboveHz?: number; seed?: number; 
   };
   if (opts.signal !== false) {
     for (const comb of R44.combs) {
+      const percent = comb.system === 'rotor' ? rotorPercent : enginePercent;
+      const scale =
+        comb.system === 'rotor' ? (opts.rotorScale ?? 1) : (opts.engineScale ?? 1);
       for (let k = 1; ; k++) {
         const f = comb.fundamentalHz * k * (percent / 100);
         if (f > 1400) break;
         if (f < 20) continue;
-        let amp = (0.16 * synthAmp[comb.label]) / (1 + f / 280);
+        let amp = (0.16 * synthAmp[comb.label] * scale) / (1 + f / 280);
         if (opts.dampAboveHz !== undefined && f > opts.dampAboveHz) {
           amp *= Math.pow(10, -30 / 20); // -30 dB above the knee-damping corner
         }
@@ -62,13 +79,16 @@ function synthPcm(percent: number, opts: { dampAboveHz?: number; seed?: number; 
 
 for (const percent of [70, 90, 101.5, 108]) {
   test(`recovers ${percent}% RPM from synthetic PCM`, () => {
-    const est = estimateFromPcm(synthPcm(percent, { seed: 1000 + percent }), SR);
+    const est = estimateFromPcm(synthPcm(percent, percent, { seed: 1000 + percent }), SR);
     assert.ok(
       Math.abs(est.percent - percent) <= 0.3,
       `expected ${percent} ±0.3, got ${est.percent.toFixed(3)} (conf ${est.confidence.toFixed(2)})`,
     );
     assert.ok(est.confidence > 0.5, `confidence too low: ${est.confidence}`);
-    // Gauges derive from the single fitted percent.
+    // Married: no split, rotor == engine == percent, gauges derive from it.
+    assert.equal(est.split, false, 'married synthetic must not declare split');
+    assert.equal(est.rotorPercent, est.percent);
+    assert.equal(est.enginePercent, est.percent);
     assert.ok(Math.abs(est.mainRotorRpm - 4 * est.percent) < 1e-6);
     assert.ok(Math.abs(est.engineRpm - 26.65 * est.percent) < 1e-6);
     assert.ok(Math.abs(est.tailRotorRpm - 23.79 * est.percent) < 1e-6);
@@ -76,7 +96,7 @@ for (const percent of [70, 90, 101.5, 108]) {
 }
 
 test('recovers 101.5% with knee-damped harmonics above 400 Hz', () => {
-  const est = estimateFromPcm(synthPcm(101.5, { dampAboveHz: 400, seed: 777 }), SR);
+  const est = estimateFromPcm(synthPcm(101.5, 101.5, { dampAboveHz: 400, seed: 777 }), SR);
   assert.ok(
     Math.abs(est.percent - 101.5) <= 0.3,
     `expected 101.5 ±0.3, got ${est.percent.toFixed(3)} (conf ${est.confidence.toFixed(2)}, score ${est.scoreDb.toFixed(1)} dB)`,
@@ -84,7 +104,7 @@ test('recovers 101.5% with knee-damped harmonics above 400 Hz', () => {
 });
 
 test('recovers 90% with knee-damped harmonics above 400 Hz', () => {
-  const est = estimateFromPcm(synthPcm(90, { dampAboveHz: 400, seed: 778 }), SR);
+  const est = estimateFromPcm(synthPcm(90, 90, { dampAboveHz: 400, seed: 778 }), SR);
   assert.ok(
     Math.abs(est.percent - 90) <= 0.3,
     `expected 90 ±0.3, got ${est.percent.toFixed(3)} (conf ${est.confidence.toFixed(2)})`,
@@ -92,12 +112,13 @@ test('recovers 90% with knee-damped harmonics above 400 Hz', () => {
 });
 
 test('noise only reports low confidence', () => {
-  const est = estimateFromPcm(synthPcm(0, { signal: false, seed: 4242 }), SR);
+  const est = estimateFromPcm(synthPcm(0, 0, { signal: false, seed: 4242 }), SR);
   assert.ok(est.confidence < 0.35, `confidence should be low, got ${est.confidence}`);
+  assert.equal(est.split, false, 'noise must not declare split');
 });
 
 test('continuity prior does not bias a locked estimate', () => {
-  const est = estimateFromPcm(synthPcm(101.5, { seed: 999 }), SR, {
+  const est = estimateFromPcm(synthPcm(101.5, 101.5, { seed: 999 }), SR, {
     previousPercent: 101.0,
     previousConfidence: 0.9,
   });
@@ -107,7 +128,7 @@ test('continuity prior does not bias a locked estimate', () => {
 test('decimate by 3 from 48 kHz still recovers percent', () => {
   // Build at 48 kHz by upsampling the 16 kHz synth x3 (zero-order hold is
   // crude but the boxcar decimation should undo it well enough <1.2 kHz).
-  const base = synthPcm(101.5, { seed: 31337 });
+  const base = synthPcm(101.5, 101.5, { seed: 31337 });
   const up = new Float32Array(base.length * 3);
   for (let i = 0; i < base.length; i++) {
     up[i * 3] = up[i * 3 + 1] = up[i * 3 + 2] = base[i];
@@ -140,5 +161,79 @@ test('real R44 spectrum 2026-12-28 11:40 PST reads ~101.8% (installed tach 102%)
   assert.ok(
     est.confidence >= 0.6,
     `confidence should beat v1's 0.53, got ${est.confidence.toFixed(3)}`,
+  );
+  // Real governed flight: married, rotor == engine.
+  assert.equal(est.split, false, 'real governed spectrum must not declare split');
+  assert.equal(est.rotorPercent, est.percent);
+  assert.equal(est.enginePercent, est.percent);
+});
+
+// --- v3 split (autorotation) tests -------------------------------------
+// Rotor accuracy target <= 0.5 points, engine <= 1.0 (actual synthetic
+// errors are ~0.05; assertions keep headroom for seed variation while
+// staying far tighter than the ~30-point split being detected).
+
+for (const [rotor, engine] of [
+  [102, 70],
+  [95, 65],
+  [108, 75],
+] as const) {
+  test(`autorotation split rotor ${rotor}% / engine ${engine}%`, () => {
+    const est = estimateFromPcm(synthPcm(rotor, engine, { seed: 5000 + rotor }), SR);
+    assert.equal(est.split, true, `expected split, gain ${(est.splitJointScoreDb - est.marriedJointScoreDb).toFixed(2)}`);
+    assert.ok(
+      Math.abs(est.rotorPercent - rotor) <= 0.5,
+      `rotor expected ${rotor} ±0.5, got ${est.rotorPercent.toFixed(3)}`,
+    );
+    assert.ok(
+      Math.abs(est.enginePercent - engine) <= 1.0,
+      `engine expected ${engine} ±1.0, got ${est.enginePercent.toFixed(3)}`,
+    );
+    // percent is the rotor reading; gauges split accordingly.
+    assert.equal(est.percent, est.rotorPercent);
+    assert.ok(Math.abs(est.mainRotorRpm - 4 * rotor) <= 2);
+    assert.ok(Math.abs(est.tailRotorRpm - 23.79 * rotor) <= 12);
+    assert.ok(Math.abs(est.engineRpm - 26.65 * engine) <= 27);
+    assert.ok(est.rotorConfidence > 0.5, `rotor confidence ${est.rotorConfidence}`);
+  });
+}
+
+test('autorotation split survives knee damping above 400 Hz', () => {
+  const est = estimateFromPcm(
+    synthPcm(102, 70, { dampAboveHz: 400, seed: 6001 }),
+    SR,
+  );
+  assert.equal(est.split, true);
+  assert.ok(Math.abs(est.rotorPercent - 102) <= 0.5, `rotor ${est.rotorPercent.toFixed(2)}`);
+  assert.ok(Math.abs(est.enginePercent - 70) <= 1.0, `engine ${est.enginePercent.toFixed(2)}`);
+});
+
+test('autorotation split with quiet idling engine (x0.4 amplitude)', () => {
+  const est = estimateFromPcm(synthPcm(102, 70, { engineScale: 0.4, seed: 6002 }), SR);
+  assert.equal(est.split, true);
+  assert.ok(Math.abs(est.rotorPercent - 102) <= 0.5, `rotor ${est.rotorPercent.toFixed(2)}`);
+  assert.ok(Math.abs(est.enginePercent - 70) <= 1.0, `engine ${est.enginePercent.toFixed(2)}`);
+});
+
+for (const percent of [101.8, 72, 98]) {
+  test(`married ${percent}% does not declare split`, () => {
+    // 101.8 governed, 72 idle, 98 governor-override dip (both move together).
+    const est = estimateFromPcm(synthPcm(percent, percent, { seed: 7000 + percent }), SR);
+    assert.equal(est.split, false, `gain ${(est.splitJointScoreDb - est.marriedJointScoreDb).toFixed(2)}`);
+    assert.ok(
+      Math.abs(est.percent - percent) <= 0.3,
+      `expected ${percent} ±0.3, got ${est.percent.toFixed(3)}`,
+    );
+  });
+}
+
+test('degenerate split rotor 100 / engine 60 still reads rotor correctly', () => {
+  // Engine firing comb (80 Hz) sits almost exactly on the tail comb
+  // (79.3 Hz): the split is near-unobservable and may not be declared.
+  // The safety-relevant requirement is that ROTOR still reads ~100.
+  const est = estimateFromPcm(synthPcm(100, 60, { seed: 8001 }), SR);
+  assert.ok(
+    Math.abs(est.rotorPercent - 100) <= 0.5,
+    `rotor expected 100 ±0.5, got ${est.rotorPercent.toFixed(3)} (split=${est.split})`,
   );
 });
