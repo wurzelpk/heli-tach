@@ -42,13 +42,24 @@ Design: two-parameter fit.
 - Purpose: catch droop/overspeed excursions after the fact.
 
 ## 3. R22 support
-- Aircraft profile selector (R44 / R22), persisted.
-- R22 constants researched Dec 28, 2026, to verify against N7190J
-  documents before use: at 100% main 510 rpm, engine 2550 rpm,
-  tail 3265 rpm.
-- Verify tail constant and all ranges against POH, same as R44 tail
-  (2379 rpm @100%, derived, empirically supported, not yet
-  document-verified).
+**Status (2026-12-31): built, synthetic-validated, for a probable
+R22 flight that day.** Clean `AircraftProfile` abstraction (id, label,
+rpm@100, firings/rev, combs, E/R tach ranges, governed band, search
+bounds); big R44 | R22 Beta II selector in both UIs, locked while
+running; range coloring per profile; `aircraft` field in log/CSV/
+spectrum snapshot. Web persists selection (widget state +
+localStorage); Expo does not (no storage dep — defaults to R44).
+- R22 Beta II constants from R22 POH sections 1–2 rev 22 Feb 2024:
+  at 100% main 510 rpm, engine 2550 rpm, O-360-J2A 4-cyl (2 firings/
+  rev, firing comb 85 Hz); tail 3265 rpm DERIVED (599 fps, 3 ft 6 in).
+  Beta II tach markings encoded (green 101–104 both; see README).
+- Synthetic R22 tests pass (governed 103, idle 72, autos 102/70 and
+  97/65, knee-damped, degenerate 100/64 rotor-correct, range colors);
+  R44 fixture unchanged at 101.80% / conf 0.64.
+- **Still needed: first R22 flight data** (installed-tach comparison,
+  governed spectrum snapshot, log) to validate tail constant and
+  assumed R44 comb weights. Known synthetic limit: quiet-engine
+  (×0.4) R22 autorotation doesn't declare split; rotor still correct.
 
 ## 4. Robinson-style tachometer view
 - Dual-arc E/R gauge like the installed Robinson tach (see app icon),
@@ -60,5 +71,6 @@ Design: two-parameter fit.
   alternative display, not a replacement.
 
 ## Suggested order
-1 (estimator core done synthetically; needs real autorotation data) → 4 (display, needs POH
-ranges) → 3 (profile + ranges) → 2 (small, any time after 1).
+1 (estimator core done synthetically; needs real autorotation data) → 3 (done
+synthetically 2026-12-31; needs first R22 flight data) → 4 (display; R22 ranges
+now encoded, R44 ranges still to verify from POH) → 2 (small, any time).

@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { R44, decimate, estimateFromPcm, estimateFromSpectrum } from '../src/estimator.ts';
+import {
+  R22_BETA2,
+  R44,
+  decimate,
+  estimateFromPcm,
+  estimateFromSpectrum,
+  profileById,
+  rangeColor,
+  type AircraftProfile,
+} from '../src/estimator.ts';
 
 // Deterministic PRNG so tests are reproducible.
 function rng(seed: number) {
@@ -17,7 +26,8 @@ const SR = 16000;
 const N = 32768;
 
 /**
- * Synthetic cabin audio: sine harmonics of every R44 comb, amplitudes
+ * Synthetic cabin audio: sine harmonics of every comb of the given
+ * profile (default R44), amplitudes
  * decaying with frequency, plus broadband noise. Rotor combs (main +
  * tail blade-pass) are generated at `rotorPercent`, engine combs
  * (rotation + firing) at `enginePercent`, so autorotation splits can
@@ -35,8 +45,10 @@ function synthPcm(
     signal?: boolean;
     engineScale?: number;
     rotorScale?: number;
+    profile?: AircraftProfile;
   } = {},
 ) {
+  const profile = opts.profile ?? R44;
   const rand = rng(opts.seed ?? 12345);
   const pcm = new Float32Array(N);
   // Synthetic comb amplitudes are FIXED here, deliberately not read from
@@ -49,7 +61,7 @@ function synthPcm(
     'engine firing': 1.15,
   };
   if (opts.signal !== false) {
-    for (const comb of R44.combs) {
+    for (const comb of profile.combs) {
       const percent = comb.system === 'rotor' ? rotorPercent : enginePercent;
       const scale =
         comb.system === 'rotor' ? (opts.rotorScale ?? 1) : (opts.engineScale ?? 1);
@@ -236,4 +248,101 @@ test('degenerate split rotor 100 / engine 60 still reads rotor correctly', () =>
     Math.abs(est.rotorPercent - 100) <= 0.5,
     `rotor expected 100 ±0.5, got ${est.rotorPercent.toFixed(3)} (split=${est.split})`,
   );
+});
+
+// --- R22 Beta II tests (2026-12-31, synthetic only) ---------------------
+// Constants: R22 POH sections 1-2 rev 22 Feb 2024 (see estimator.ts).
+// Comb amplitudes in synthPcm are the R44-assumed ones; real Beta II
+// cabin amplitudes are unmeasured until today's flight data.
+
+test('R22 profile constants and comb fundamentals', () => {
+  assert.equal(R22_BETA2.id, 'r22-beta2');
+  assert.equal(profileById('r22-beta2'), R22_BETA2);
+  assert.equal(profileById('bogus'), R44);
+  assert.equal(R22_BETA2.firingsPerRev, 2);
+  const byLabel = Object.fromEntries(
+    R22_BETA2.combs.map((c) => [c.label, c.fundamentalHz]),
+  );
+  assert.ok(Math.abs(byLabel['main blade-pass'] - 17.0) < 0.01);
+  assert.ok(Math.abs(byLabel['tail blade-pass'] - 108.83) < 0.05);
+  assert.ok(Math.abs(byLabel['engine rotation'] - 42.5) < 0.01);
+  assert.ok(Math.abs(byLabel['engine firing'] - 85.0) < 0.01);
+});
+
+for (const [rotor, engine, label] of [
+  [103, 103, 'married governed 103'],
+  [72, 72, 'married idle/warm-up 72'],
+  [102, 70, 'autorotation rotor 102 / engine 70'],
+  [97, 65, 'autorotation rotor 97 (low-rotor horn) / engine 65'],
+] as const) {
+  test(`R22 ${label}`, () => {
+    const est = estimateFromPcm(
+      synthPcm(rotor, engine, { seed: 9000 + rotor, profile: R22_BETA2 }),
+      SR,
+      { profile: R22_BETA2 },
+    );
+    assert.equal(est.aircraftId, 'r22-beta2');
+    assert.equal(
+      est.split,
+      rotor !== engine,
+      `split classification, gain ${(est.splitJointScoreDb - est.marriedJointScoreDb).toFixed(2)}`,
+    );
+    assert.ok(
+      Math.abs(est.rotorPercent - rotor) <= 0.5,
+      `rotor expected ${rotor} ±0.5, got ${est.rotorPercent.toFixed(3)}`,
+    );
+    assert.ok(
+      Math.abs(est.enginePercent - engine) <= 1.0,
+      `engine expected ${engine} ±1.0, got ${est.enginePercent.toFixed(3)}`,
+    );
+    // Gauges derive from R22 constants: main 510, engine 2550, tail 3265 @100%.
+    assert.ok(Math.abs(est.mainRotorRpm - 5.1 * rotor) <= 3);
+    assert.ok(Math.abs(est.engineRpm - 25.5 * engine) <= 26);
+    assert.ok(Math.abs(est.tailRotorRpm - 32.65 * rotor) <= 17);
+  });
+}
+
+test('R22 married governed 103 survives knee damping above 400 Hz', () => {
+  const est = estimateFromPcm(
+    synthPcm(103, 103, { dampAboveHz: 400, seed: 9101, profile: R22_BETA2 }),
+    SR,
+    { profile: R22_BETA2 },
+  );
+  assert.equal(est.split, false);
+  assert.ok(
+    Math.abs(est.rotorPercent - 103) <= 0.5,
+    `rotor ${est.rotorPercent.toFixed(3)} (conf ${est.confidence.toFixed(2)})`,
+  );
+});
+
+test('R22 degenerate split rotor 100 / engine 64 still reads rotor correctly', () => {
+  // Firing comb at 54.4 Hz = tail blade-pass / 2: every other firing
+  // harmonic coincides with a tail harmonic. Split may or may not
+  // declare; rotor must read ~100 either way.
+  const est = estimateFromPcm(
+    synthPcm(100, 64, { seed: 9102, profile: R22_BETA2 }),
+    SR,
+    { profile: R22_BETA2 },
+  );
+  assert.ok(
+    Math.abs(est.rotorPercent - 100) <= 0.5,
+    `rotor expected 100 ±0.5, got ${est.rotorPercent.toFixed(3)} (split=${est.split})`,
+  );
+});
+
+test('range colors follow profile tach markings', () => {
+  // R22 green 101-104 both systems.
+  assert.equal(rangeColor(103, R22_BETA2.ranges.rotor, 0.9), '#2eff8b');
+  assert.equal(rangeColor(103, R22_BETA2.ranges.engine, 0.9), '#2eff8b');
+  // Rotor 97: yellow arc. Rotor 85: red. Rotor 65: yellow (tail resonance).
+  assert.equal(rangeColor(97, R22_BETA2.ranges.rotor, 0.9), '#ffd60a');
+  assert.equal(rangeColor(85, R22_BETA2.ranges.rotor, 0.9), '#ff453a');
+  assert.equal(rangeColor(65, R22_BETA2.ranges.rotor, 0.9), '#ffd60a');
+  // Engine 97 / 106: red arcs. Engine 65: yellow.
+  assert.equal(rangeColor(97, R22_BETA2.ranges.engine, 0.9), '#ff453a');
+  assert.equal(rangeColor(106, R22_BETA2.ranges.engine, 0.9), '#ff453a');
+  assert.equal(rangeColor(65, R22_BETA2.ranges.engine, 0.9), '#ffd60a');
+  // Low confidence always grey; R44 display band preserved.
+  assert.equal(rangeColor(103, R22_BETA2.ranges.rotor, 0.2), '#8a8a8a');
+  assert.equal(rangeColor(101.8, R44.ranges.rotor, 0.64), '#2eff8b');
 });

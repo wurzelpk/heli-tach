@@ -1,7 +1,7 @@
 /**
  * Heli Tach estimator — pure TypeScript, no platform dependencies.
  *
- * Idea: in an R44 with the clutch engaged, engine, main rotor and tail
+ * Idea: in an R44 or R22 with the clutch engaged, engine, main rotor and tail
  * rotor are gear-locked at fixed ratios, so there is only ONE unknown:
  * percent RPM (the "married" fit, v1/v2). In autorotation (and during
  * start / clutch engagement) the engine and rotor decouple: the rotor
@@ -13,15 +13,61 @@
  *
  * This is an experimental backup aid only. It is NOT a substitute for the
  * installed tachometer. The split fit is synthetic-validated only;
- * real autorotation acoustics are still unmeasured.
+ * real autorotation acoustics are still unmeasured. R22 support
+ * (2026-12-31) is likewise synthetic-validated only until its first
+ * flight data is captured.
  */
 
+/** Tachometer marking ranges in percent RPM. Empty arrays / null mean
+ *  "not encoded" (not documented for that profile) — the UI then falls
+ *  back to caution coloring outside the green band. */
+export interface RangeSet {
+  green: [number, number] | null;
+  yellow: [number, number][];
+  red: [number, number][];
+}
+
 export interface AircraftProfile {
-  name: string;
+  /** Stable id used in logs/snapshots: 'r44' | 'r22-beta2'. */
+  id: string;
+  /** Display label, e.g. 'R44', 'R22 Beta II'. */
+  label: string;
   /** RPM of each system at 100% tachometer reading. */
   rpmAt100: { engine: number; mainRotor: number; tailRotor: number };
+  /** Engine firings per crankshaft revolution (4-stroke: cylinders / 2).
+   *  R44 IO-540 6-cyl => 3; R22 O-360 4-cyl => 2. This sets the
+   *  engine-firing comb fundamental. */
+  firingsPerRev: number;
   /** Acoustic comb fundamentals (Hz) at 100%. */
   combs: Comb[];
+  /** Tach marking ranges per system, for UI coloring. */
+  ranges: { rotor: RangeSet; engine: RangeSet };
+  /** Governed / normal operating band (percent), if documented. */
+  governed: [number, number] | null;
+  /** Estimator search bounds (percent). Engine searches lower because
+   *  it idles well below rotor speed in autorotation. */
+  search: { minPercent: number; maxPercent: number; engineMinPercent: number };
+}
+
+/**
+ * Build the four acoustic combs for a profile. Weights and maxHz caps
+ * are the v2 values tuned on the real R44 spectrum (see R44 below);
+ * for the R22 they are ASSUMED to transfer until R22 flight data says
+ * otherwise — comb amplitudes in a Beta II cabin are unmeasured.
+ */
+function makeCombs(
+  rpmAt100: AircraftProfile['rpmAt100'],
+  firingsPerRev: number,
+): Comb[] {
+  return [
+    // 2-blade main rotor blade-pass. Dense comb, and phone mics roll
+    // off the fundamental; harmonics carry it.
+    { label: 'main blade-pass', system: 'rotor', fundamentalHz: (2 * rpmAt100.mainRotor) / 60, weight: 0.25, maxHz: 420 },
+    { label: 'engine rotation', system: 'engine', fundamentalHz: rpmAt100.engine / 60, weight: 0.25, maxHz: 450 },
+    // 2-blade tail rotor blade-pass.
+    { label: 'tail blade-pass', system: 'rotor', fundamentalHz: (2 * rpmAt100.tailRotor) / 60, weight: 1.2, maxHz: 850 },
+    { label: 'engine firing', system: 'engine', fundamentalHz: (firingsPerRev * rpmAt100.engine) / 60, weight: 1.6, maxHz: 1200 },
+  ];
 }
 
 export interface Comb {
@@ -44,37 +90,121 @@ export interface Comb {
  * Tail 2379 at 100% is DERIVED (614 fps tip speed at 102% over a
  * 4 ft 10 in rotor => 2427 rpm at 102%; also driveline x 31/27 tail box).
  * Verify tail RPM against the N129ES POH / maintenance manual.
+ *
+ * Comb weights: v2 values tuned 2026-12-28 from the first real
+ * in-flight spectrum (test/fixtures/r44-2026-12-28-1140.json; installed
+ * tach 102%, v1 read 101.78% at confidence 0.53). In that spectrum the
+ * engine-firing fundamental (~135.7 Hz, -64 dB) and 2nd harmonic
+ * (~271 Hz, -64 dB) were the strongest peaks, tail blade-pass harmonics
+ * were strong through ~7th, and main blade-pass / engine rotation were
+ * weak (main also bin-limited at 48 kHz / 32768 FFT). So firing and
+ * tail weights went up, main/rotation down — but not to zero: one
+ * spectrum at one RPM/placement must not discard combs that may carry
+ * the fit at other RPMs or placements. Result on the fixture: 101.80%,
+ * confidence 0.64. maxHz caps left at v1 values — extending the tail
+ * comb to 1100 Hz scored worse.
+ *
+ * Ranges: only the governed band 101-102% is documented in this repo
+ * (SPEC.md / flight data); full R44 tach markings are NOT encoded here
+ * rather than guessed. `green` below is the display band the UI has
+ * always used (100.5-102.5), preserved exactly — it is a display
+ * convention, not a POH tach marking.
  */
 export const R44: AircraftProfile = {
-  name: 'R44',
+  id: 'r44',
+  label: 'R44',
   rpmAt100: { engine: 2665, mainRotor: 400, tailRotor: 2379 },
-  // v2 weights, tuned 2026-12-28 from the first real in-flight spectrum
-  // (test/fixtures/r44-2026-12-28-1140.json; installed tach 102%, v1 read
-  // 101.78% at confidence 0.53). In that spectrum the engine-firing
-  // fundamental (~135.7 Hz, -64 dB) and 2nd harmonic (~271 Hz, -64 dB)
-  // were the strongest peaks, tail blade-pass harmonics were strong
-  // through ~7th, and main blade-pass / engine rotation were weak
-  // (main also bin-limited at 48 kHz / 32768 FFT). So firing and tail
-  // weights went up, main/rotation down — but not to zero: one spectrum
-  // at one RPM/placement must not discard combs that may carry the fit
-  // at other RPMs or placements, and they still help disambiguate.
-  // Result on the fixture: 101.80%, confidence 0.64; synthetic and
-  // knee-damped cases unchanged in accuracy. maxHz caps were left at
-  // v1 values — extending the tail comb to 1100 Hz scored worse.
-  combs: [
-    // 2-blade main rotor: blade-pass = 2 * 400/60 = 13.333 Hz.
-    // Dense comb, and phone mics roll off the fundamental; harmonics carry it.
-    { label: 'main blade-pass', system: 'rotor', fundamentalHz: (2 * 400) / 60, weight: 0.25, maxHz: 420 },
-    // Engine rotation: 2665/60 = 44.42 Hz.
-    { label: 'engine rotation', system: 'engine', fundamentalHz: 2665 / 60, weight: 0.25, maxHz: 450 },
-    // 2-blade tail rotor: blade-pass = 2 * 2379/60 = 79.3 Hz.
-    { label: 'tail blade-pass', system: 'rotor', fundamentalHz: (2 * 2379) / 60, weight: 1.2, maxHz: 850 },
-    // IO-540, 6 cylinders, 4-stroke: 3 firings/rev => 3 * 2665/60 = 133.25 Hz.
-    { label: 'engine firing', system: 'engine', fundamentalHz: (3 * 2665) / 60, weight: 1.6, maxHz: 1200 },
-  ],
+  firingsPerRev: 3, // IO-540, 6 cylinders, 4-stroke
+  combs: makeCombs({ engine: 2665, mainRotor: 400, tailRotor: 2379 }, 3),
+  ranges: {
+    rotor: { green: [100.5, 102.5], yellow: [], red: [] },
+    engine: { green: [100.5, 102.5], yellow: [], red: [] },
+  },
+  governed: [101, 102],
+  search: { minPercent: 55, maxPercent: 115, engineMinPercent: 45 },
 };
 
+/**
+ * R22 Beta II constants — Robinson R22 POH sections 1-2, revised
+ * 22 Feb 2024:
+ *   https://robinsonstage.blob.core.windows.net/uploads/assets/r22_poh_1_f2700c9508.pdf
+ *   https://robinsonstage.blob.core.windows.net/uploads/assets/r22_poh_2_a730a7b2f8.pdf
+ * 100% = engine 2550 rpm, main rotor 510 rpm (POH performance
+ * definitions). Engine Lycoming O-360-J2A, FOUR cylinder => 2 firings
+ * per rev (vs R44's 3) — firing comb 85.0 Hz at 100%.
+ * Tail 3265 rpm at 100% is DERIVED (3 ft 6 in diameter, 599 fps tip
+ * speed at 100%: 599*60/(pi*3.5) = 3265), same status as the R44 tail
+ * constant. Combs at 100%: main blade-pass 17.0 Hz, tail blade-pass
+ * ~108.8 Hz, engine rotation 42.5 Hz, engine firing 85.0 Hz.
+ * Beta II (O-360) tach markings: green 101-104% both E and R; rotor
+ * yellow 90-101 and 104-110, red below 90 / above 110, yellow 60-70
+ * (tail resonance); engine red arcs 90-101 and 104-110, yellow 60-70.
+ * Governed/takeoff 102-104%, warm-up 70-75%, low rotor horn 97%,
+ * power-on rotor limits 101-104%, power-off 90-110%.
+ *
+ * Aliasing geometry (vs R44): firing 85 Hz sits BELOW tail 108.8 Hz
+ * (R44 firing is above tail). Exact coincidences at married RPM:
+ * firing = 5x main blade-pass, rotation = 2.5x main. Split aliases:
+ * engine fit e = 1.28*r would put firing on tail (out of search range
+ * for governed rotor); e ~ 64 with rotor 100 puts firing at tail/2
+ * (every other firing harmonic coincides with a tail harmonic — the
+ * R22 analogue of the R44 rotor-100/engine-60 degenerate case, rotor
+ * must still read correctly there). The explaining-away joint score
+ * handles these the same way as R44; synthetic tests cover them.
+ * Comb weights/caps assumed from R44 tuning (see makeCombs).
+ */
+export const R22_BETA2: AircraftProfile = {
+  id: 'r22-beta2',
+  label: 'R22 Beta II',
+  rpmAt100: { engine: 2550, mainRotor: 510, tailRotor: 3265 },
+  firingsPerRev: 2, // O-360-J2A, 4 cylinders, 4-stroke
+  combs: makeCombs({ engine: 2550, mainRotor: 510, tailRotor: 3265 }, 2),
+  ranges: {
+    rotor: {
+      green: [101, 104],
+      yellow: [[60, 70], [90, 101], [104, 110]],
+      red: [[0, 90], [110, 200]],
+    },
+    engine: {
+      green: [101, 104],
+      yellow: [[60, 70]],
+      red: [[90, 101], [104, 110]],
+    },
+  },
+  governed: [102, 104],
+  search: { minPercent: 55, maxPercent: 115, engineMinPercent: 45 },
+};
+
+export const PROFILES: AircraftProfile[] = [R44, R22_BETA2];
+
+export function profileById(id: string | undefined | null): AircraftProfile {
+  return PROFILES.find((p) => p.id === id) ?? R44;
+}
+
+/**
+ * UI color for a percent reading under a profile's ranges. Grey when
+ * the fit is not trustworthy; green only inside the green band with a
+ * confident fit; red/yellow inside encoded arcs; caution yellow
+ * anywhere else (including unencoded territory).
+ */
+export function rangeColor(
+  percent: number,
+  ranges: RangeSet,
+  confidence: number,
+): string {
+  if (confidence < 0.35) return '#8a8a8a';
+  const inBand = (b: [number, number]) => percent >= b[0] && percent <= b[1];
+  if (ranges.green && inBand(ranges.green) && confidence > 0.6) return '#2eff8b';
+  // Yellow before red: the R22 rotor yellow 60-70 (tail resonance) arc
+  // sits inside the red-below-90 region and must show yellow there.
+  if (ranges.yellow.some(inBand)) return '#ffd60a';
+  if (ranges.red.some(inBand)) return '#ff453a';
+  return '#ffd60a';
+}
+
 export interface Estimate {
+  /** Profile id this estimate was computed with ('r44' | 'r22-beta2'). */
+  aircraftId: string;
   /**
    * Primary fitted percent RPM (e.g. 101.5). This is the ROTOR percent:
    * when married it is the joint married fit; when split it is the
@@ -368,6 +498,8 @@ function runnerUp(curve: CoarsePoint[], percent: number): number {
  * peaks are counted roughly once between the two systems, and the
  * denominator is the FIXED total harmonic weight, so an alias fit that
  * only re-explains the other system's peaks gains ~nothing over
+ * (R22 geometry differs — firing below tail, degenerate near
+ * rotor 100 / engine 64 — see R22_BETA2 comment; same mechanism.)
  * leaving that system unexplained — while a true second system, whose
  * peaks are at distinct frequencies, adds its full score. The smooth
  * Gaussian discount (1.4% width, about a semitone/4) also keeps the
@@ -460,10 +592,10 @@ export function estimateFromSpectrum(
   options: EstimatorOptions = {},
 ): Estimate {
   const profile = options.profile ?? R44;
-  const minP = options.minPercent ?? 55;
-  const maxP = options.maxPercent ?? 115;
+  const minP = options.minPercent ?? profile.search.minPercent;
+  const maxP = options.maxPercent ?? profile.search.maxPercent;
   // Engine can idle well below rotor speed in autorotation; search lower.
-  const engineMinP = Math.min(minP, 45);
+  const engineMinP = Math.min(minP, profile.search.engineMinPercent);
   const binHz = sampleRate / fftSize;
   const norm = normalizeSpectrum(db, sampleRate, fftSize);
   const harmonics = buildHarmonics(profile);
@@ -601,6 +733,7 @@ export function estimateFromSpectrum(
     : marriedConfidence;
 
   return {
+    aircraftId: profile.id,
     percent: rotorPercent,
     rotorPercent,
     enginePercent,

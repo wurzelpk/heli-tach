@@ -17,10 +17,12 @@ import {
 } from 'react-native';
 
 import {
-  R44,
+  PROFILES,
   decimate,
   estimateFromSpectrum,
   normalizeSpectrum,
+  profileById,
+  rangeColor,
   spectrumDbFromPcm,
   type Estimate,
 } from './src/estimator';
@@ -31,6 +33,7 @@ const TARGET_RATE = 16000;
 
 interface LogEntry {
   t: string;
+  aircraft: string;
   /** Rotor percent (primary reading; kept as `percent` for compatibility). */
   percent: number;
   rotorPercent: number;
@@ -70,6 +73,15 @@ export default function App() {
   const [status, setStatus] = useState('Tap START on the ground. Then leave it alone.');
   const [bars, setBars] = useState<number[]>([]);
   const [logCount, setLogCount] = useState(0);
+  // Aircraft selection. Not persisted: no storage dependency is in the
+  // app, and adding a native dep for this is not worth it today. It
+  // defaults to R44 on every launch — the selector is deliberately big
+  // and the selected aircraft is in the title, because the wrong
+  // profile means wrong numbers.
+  const [profileId, setProfileId] = useState('r44');
+  const profile = profileById(profileId);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
 
   const ringRef = useRef(new Float32Array(FFT_SIZE));
   const writeRef = useRef(0);
@@ -109,6 +121,7 @@ export default function App() {
 
     const db = spectrumDbFromPcm(window);
     const est = estimateFromSpectrum(db, rateRef.current, FFT_SIZE, {
+      profile: profileRef.current,
       previousPercent: prevRef.current?.percent,
       previousConfidence: prevRef.current?.confidence,
       previousRotorPercent: prevRef.current?.rotorPercent,
@@ -136,6 +149,7 @@ export default function App() {
     if (logRef.current.length < 40000) {
       logRef.current.push({
         t: new Date().toISOString(),
+        aircraft: est.aircraftId,
         percent: est.percent,
         rotorPercent: est.rotorPercent,
         enginePercent: est.enginePercent,
@@ -187,12 +201,12 @@ export default function App() {
   const shareLog = useCallback(async () => {
     const rows = logRef.current.map(
       (e) =>
-        `${e.t},${e.percent.toFixed(2)},${e.rotorPercent.toFixed(2)},${e.enginePercent.toFixed(2)},${e.split ? 1 : 0},${e.engine.toFixed(0)},${e.main.toFixed(0)},${e.tail.toFixed(0)},${e.confidence.toFixed(2)},${e.scoreDb.toFixed(1)}`,
+        `${e.t},${e.aircraft},${e.percent.toFixed(2)},${e.rotorPercent.toFixed(2)},${e.enginePercent.toFixed(2)},${e.split ? 1 : 0},${e.engine.toFixed(0)},${e.main.toFixed(0)},${e.tail.toFixed(0)},${e.confidence.toFixed(2)},${e.scoreDb.toFixed(1)}`,
     );
     await Share.share({
       title: 'Heli Tach log',
       message: [
-        'time,percent,rotor_percent,engine_percent,split,engine_rpm,main_rpm,tail_rpm,confidence,score_db',
+        'time,aircraft,percent,rotor_percent,engine_percent,split,engine_rpm,main_rpm,tail_rpm,confidence,score_db',
         ...rows,
       ].join('\n'),
     });
@@ -211,6 +225,7 @@ export default function App() {
       title: 'Heli Tach spectrum snapshot',
       message: JSON.stringify({
         capturedAt: new Date().toISOString(),
+        aircraft: profileRef.current.id,
         sampleRate: snap.sampleRate,
         fftSize: FFT_SIZE,
         estimate: prevRef.current,
@@ -221,12 +236,14 @@ export default function App() {
 
   const conf = estimate?.confidence ?? 0;
   const pct = estimate?.percent ?? null;
+  // Big numeral is rotor %: color by the profile's rotor tach ranges.
   const valueColor =
-    pct === null || conf < 0.35
-      ? '#8a8a8a'
-      : pct >= 100.5 && pct <= 102.5 && conf > 0.6
-        ? '#2eff8b'
-        : '#ffd60a';
+    pct === null ? '#8a8a8a' : rangeColor(pct, profile.ranges.rotor, conf);
+  const engineColor = !estimate
+    ? '#8a8a8a'
+    : estimate.split
+      ? '#ffd60a'
+      : rangeColor(estimate.enginePercent, profile.ranges.engine, conf);
   const confLabel =
     pct === null ? 'NO READING' : conf > 0.65 ? 'LOCKED' : conf > 0.35 ? 'WEAK' : 'LOW CONFIDENCE';
 
@@ -234,7 +251,7 @@ export default function App() {
   // engine firing comb at engine % (they separate when split).
   const markers: { left: number; color: string }[] = [];
   if (pct !== null && estimate) {
-    for (const comb of R44.combs) {
+    for (const comb of profile.combs) {
       if (comb.label === 'main blade-pass' || comb.label === 'engine rotation') continue;
       const combPct = comb.system === 'rotor' ? estimate.rotorPercent : estimate.enginePercent;
       for (let k = 1; ; k++) {
@@ -252,8 +269,47 @@ export default function App() {
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       <StatusBar style="light" />
-      <Text style={styles.title}>HELI TACH · R44</Text>
+      <Text style={styles.title}>HELI TACH · {profile.label.toUpperCase()}</Text>
       <Text style={styles.warning}>Experimental backup — not a substitute for the installed tach</Text>
+
+      <View style={styles.selectorRow}>
+        {PROFILES.map((p) => {
+          const selected = p.id === profileId;
+          return (
+            <Pressable
+              key={p.id}
+              disabled={running}
+              onPress={() => {
+                setProfileId(p.id);
+                setEstimate(null);
+                prevRef.current = null;
+                setStatus(
+                  `${p.label} selected. Check this matches the helicopter before START.`,
+                );
+              }}
+              style={[
+                styles.selectorButton,
+                selected ? styles.selectorSelected : styles.selectorUnselected,
+                running && !selected ? styles.selectorDisabled : null,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.selectorText,
+                  selected ? styles.selectorTextSelected : styles.selectorTextUnselected,
+                ]}
+              >
+                {p.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Text style={styles.selectorHint}>
+        {running
+          ? `Aircraft locked to ${profile.label} while running — STOP to switch.`
+          : `Aircraft: ${profile.label}. Wrong selection = wrong numbers.`}
+      </Text>
 
       <View style={styles.percentRow}>
         <Text style={[styles.percent, { color: valueColor }]}>
@@ -280,7 +336,7 @@ export default function App() {
       <Gauge
         label={estimate ? `ENGINE ${estimate.enginePercent.toFixed(1)}%` : 'ENGINE'}
         rpm={estimate?.engineRpm ?? null}
-        color={estimate?.split ? '#ffd60a' : valueColor}
+        color={engineColor}
       />
       <Gauge label="MAIN ROTOR" rpm={estimate?.mainRotorRpm ?? null} color={valueColor} />
       <Gauge label="TAIL ROTOR" rpm={estimate?.tailRotorRpm ?? null} color={valueColor} />
@@ -320,9 +376,10 @@ export default function App() {
         </Pressable>
       </View>
       <Text style={styles.footnote}>
-        Big number is rotor %RPM. Engine and rotor are fitted separately, so an
-        autorotation split shows both (SPLIT banner). Audio is analyzed on the phone;
-        nothing is recorded or sent anywhere.
+        Big number is rotor %RPM, colored by the {profile.label} rotor tach ranges.
+        Engine and rotor are fitted separately, so an autorotation split shows both
+        (SPLIT banner). Audio is analyzed on the phone; nothing is recorded or sent
+        anywhere.
       </Text>
     </ScrollView>
   );
@@ -333,6 +390,21 @@ const styles = StyleSheet.create({
   content: { padding: 20, paddingTop: 56, paddingBottom: 40 },
   title: { color: '#ffffff', fontSize: 22, fontWeight: '800', letterSpacing: 2 },
   warning: { color: '#ffd60a', fontSize: 15, fontWeight: '700', marginTop: 4 },
+  selectorRow: { flexDirection: 'row', gap: 12, marginTop: 16 },
+  selectorButton: {
+    flex: 1,
+    borderRadius: 16,
+    borderWidth: 3,
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
+  selectorSelected: { backgroundColor: '#ffffff', borderColor: '#ffffff' },
+  selectorUnselected: { backgroundColor: '#1c1c1e', borderColor: '#555555' },
+  selectorDisabled: { opacity: 0.35 },
+  selectorText: { fontSize: 26, fontWeight: '900', letterSpacing: 1 },
+  selectorTextSelected: { color: '#000000' },
+  selectorTextUnselected: { color: '#aaaaaa' },
+  selectorHint: { color: '#ffd60a', fontSize: 15, fontWeight: '700', marginTop: 8 },
   percentRow: { flexDirection: 'row', alignItems: 'center', marginTop: 10 },
   percent: { fontSize: 96, fontWeight: '900', fontVariant: ['tabular-nums'] },
   percentUnit: { fontSize: 40, fontWeight: '800' },

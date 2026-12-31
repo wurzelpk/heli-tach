@@ -1,7 +1,13 @@
-# Heli Tach — R44 backup tachometer from microphone sound
+# Heli Tach — R44 / R22 Beta II backup tachometer from microphone sound
 
-Experimental backup tach for the R44: three gauges (engine, main rotor,
-tail rotor RPM) derived entirely from the sound the phone microphone hears.
+Experimental backup tach for the R44 and R22 Beta II: three gauges
+(engine, main rotor, tail rotor RPM) derived entirely from the sound
+the phone microphone hears. Pick the aircraft with the big
+**R44 | R22 Beta II** selector before START — the title always names
+the selected aircraft, and the selector locks while running (STOP to
+switch). Wrong selection = wrong numbers (reading an R22 signal with
+the R44 profile gives a grey low-confidence nonsense value, and vice
+versa — verified synthetically).
 
 **Not a substitute for the installed tachometer.** First real-flight
 validation, 2026-12-28: in the R44 at governed RPM it read **101.78%**
@@ -110,9 +116,50 @@ there, though rotor still reads correctly.
   101.8%. Still worth verifying against the N129ES POH/maintenance
   manual when convenient.
 
+### R22 Beta II profile (added 2026-12-31, synthetic-validated only)
+
+Numbers from the Robinson R22 POH sections 1–2, revised 22 Feb 2024
+([section 1](https://robinsonstage.blob.core.windows.net/uploads/assets/r22_poh_1_f2700c9508.pdf),
+[section 2](https://robinsonstage.blob.core.windows.net/uploads/assets/r22_poh_2_a730a7b2f8.pdf)):
+
+- 100% = **engine 2550 rpm, main rotor 510 rpm** (POH performance
+  definitions). Governed/takeoff 102–104%, warm-up 70–75%, low rotor
+  horn 97%, power-on rotor limits 101–104%, power-off 90–110%.
+- Engine Lycoming O-360-J2A, **four cylinder ⇒ 2 firings/rev** (R44
+  IO-540 is 6-cyl, 3/rev). Combs at 100%: main blade-pass 17.0 Hz,
+  tail blade-pass ~108.8 Hz, engine rotation 42.5 Hz, engine firing
+  **85.0 Hz** — note firing sits *below* tail blade-pass on the R22,
+  above it on the R44, so the aliasing geometry differs (degenerate
+  case near rotor 100% / engine 64%, where firing = tail/2; rotor
+  still reads correctly there in synthetics).
+- **Tail 3265 rpm at 100%: derived** (3 ft 6 in diameter, 599 fps tip
+  speed at 100%: 599×60/(π×3.5) = 3265), same status as the R44 tail
+  constant.
+- Beta II tach markings encoded for gauge coloring: green 101–104%
+  both E and R; rotor yellow 90–101 and 104–110, red below 90 / above
+  110, yellow 60–70 (tail resonance); engine red arcs 90–101 and
+  104–110, yellow 60–70. (R44 full tach markings are not encoded —
+  only its documented governed band; its green display band is the
+  100.5–102.5% the UI has always used.)
+- Comb weights/caps are the R44-tuned v2 values, **assumed** to
+  transfer. Real Beta II cabin amplitudes are unmeasured.
+- Selector persistence: web/widget remembers the selection (widget
+  state + localStorage, guarded). The Expo app does **not** persist it
+  (no storage dependency; adding a native dep wasn't worth it) — it
+  defaults to R44 every launch, so check the selector every time.
+- Log entries, CSV, and spectrum snapshots carry an `aircraft` field
+  (`r44` / `r22-beta2`).
+
+**Capture checklist for the first R22 flight:** select **R22 Beta II**
+before START and confirm the title says so; at stable governed
+102–104% note the installed tach reading + clock time; tap **Copy
+spectrum** at governed RPM; after shutdown STOP, then **Copy log
+CSV** and paste both to Marge. A spectrum at warm-up 70–75% is a
+bonus. Until that data exists, treat R22 readings as unvalidated.
+
 ## Tests
 
-In `app/`: `npm test` (19 tests, all passing) and `npm run typecheck`.
+In `app/`: `npm test` (27 tests, all passing) and `npm run typecheck`.
 Verified with Node v24.22.1 / npm 10.9.4.
 
 Synthetic cabin audio (harmonic combs + broadband noise) at 70%, 90%,
@@ -142,15 +189,28 @@ case still reading rotor correctly, and the real fixture asserting
 married. The web mirror was verified in Node against the fixture and
 synthetic splits — identical output to the TypeScript estimator.
 
+R22 tests (8, added 2026-12-31): profile constants/comb fundamentals,
+married governed 103% and idle 72%, autorotation splits rotor
+102/engine 70 and rotor 97/engine 65, knee-damped governed, the
+degenerate rotor-100/engine-64 case, and tach-range colors. Actual
+synthetic errors ≤0.03 points. Known synthetic limit: an R22
+autorotation with a quiet (×0.4) engine does not declare split
+(joint gain 0.79 vs the 0.9 threshold) though rotor still reads
+correctly — the threshold was left as calibrated rather than loosened
+on synthetic evidence alone.
+
 What tests still cannot tell us: real autorotation acoustics (see v3
-status above), spool-up/clutch transients, other placements, and the
-Expo native audio stream on a real device.
+status above), real R22 cabin acoustics at all, spool-up/clutch
+transients, other placements, and the Expo native audio stream on a
+real device.
 
 ## Using the web version (in-chat widget)
 
 1. Open the Heli Tach widget card Marge sends in chat. (A file-storage
    link to the HTML will only download in Safari — not runnable.)
-2. On the ground, tap **START**, allow microphone access.
+2. Select the aircraft (**R44** or **R22 Beta II**) and confirm the
+   title matches the helicopter. Then, on the ground, tap **START**
+   and allow microphone access. The selector locks while running.
 3. Phone on knee: screen up, bottom-edge mic clear of clothing/leg,
    secured against sliding toward the cyclic. Leave it alone in flight.
 4. After shutdown, tap **STOP**, then **Copy log CSV** and paste it to
@@ -198,7 +258,7 @@ a fresh Mac — they mirror the proven neti-app flow. Detailed version:
    Takes a minute or two. Warnings are fine; errors are not — send Marge
    a screenshot/photo of any error.
 
-4. **(Optional sanity check)** `npm test` — should say 19 pass.
+4. **(Optional sanity check)** `npm test` — should say 27 pass.
 
 5. **Log in to Expo** (skip if already logged in from neti):
    ```sh
@@ -277,3 +337,7 @@ usually one missing yes/no or an expired Apple session.
 - Confidence is calibrated on synthetics plus one real governed-RPM
   spectrum. The v3 split fit is synthetic-validated only; real
   autorotation behavior is unproven until flight data says otherwise.
+- R22 Beta II support is synthetic-validated only (2026-12-31): tail
+  constant derived, comb weights assumed from R44 tuning, no R22
+  flight data yet. First-flight capture checklist is in the R22
+  section above.
