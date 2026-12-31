@@ -478,8 +478,8 @@ function estimateFromSpectrum(db, sampleRate, fftSize, options) {
 
 const $ = (id) => document.getElementById(id);
 let audioCtx = null, analyser = null, stream = null, timer = null, wakeLock = null;
-// Selected aircraft. Persisted via widget state bridge + localStorage
-// (both guarded); defaults to R44. Wrong profile = wrong numbers, so
+// Selected aircraft. Persisted via the widget state bridge (guarded);
+// defaults to R44. Wrong profile = wrong numbers, so
 // the selector is big and the title always names the aircraft.
 let profile = R44;
 function setProfile(id, announce) {
@@ -492,7 +492,6 @@ function setProfile(id, announce) {
   $('selector-hint').textContent = timer
     ? 'Aircraft locked to ' + profile.label + ' while running — STOP to switch.'
     : 'Aircraft: ' + profile.label + '. Wrong selection = wrong numbers.';
-  try { localStorage.setItem('heli-tach-aircraft', profile.id); } catch (e) {}
   if (announce) {
     prev = null;
     $('status').textContent = profile.label +
@@ -530,12 +529,7 @@ function persistLog(force) {
   } catch (e) { /* bridge unavailable — clipboard copy still works */ }
 }
 
-// Restore persisted selection: localStorage first (synchronous), then
-// the widget bridge (authoritative in the in-chat widget).
-try {
-  const saved = localStorage.getItem('heli-tach-aircraft');
-  if (saved) setProfile(saved, false);
-} catch (e) {}
+// Restore persisted selection from the widget bridge.
 try {
   const bridge = window.hatchWidget;
   if (bridge && typeof bridge.getState === 'function') {
