@@ -440,11 +440,18 @@ function estimateFromSpectrum(db, sampleRate, fftSize, options) {
   const rotorConfidence = fitConfidence(rotorScoreDb, runnerUp(rotorCurve, bestR));
   const engineConfidence = fitConfidence(engineScoreDb, runnerUp(engineCurve, bestE));
 
+  // Split decision (mirrors estimator.ts; see there for full
+  // rationale/margins). Gate lowered 5 -> 3.5 after first real
+  // autorotation (R22 2026-12-31, scores 4.13/4.74, gain 1.13) was
+  // suppressed; safety tier declares at divergence > 10 down to 3.0
+  // so the headline can never be the married engine number.
+  const divergence = Math.abs(bestR - bestE);
+  const gain = splitJointScore - marriedJointScore;
+  const minSubsystemScore = Math.min(rotorScoreDb, engineScoreDb);
   const split =
-    Math.abs(bestR - bestE) > 3 &&
-    splitJointScore > marriedJointScore + 0.9 &&
-    rotorScoreDb > 5 &&
-    engineScoreDb > 5;
+    gain > 0.9 &&
+    ((divergence > 3 && minSubsystemScore > 3.5) ||
+      (divergence > 10 && minSubsystemScore > 3.0));
 
   const rotorPercent = split ? bestR : marriedPercent;
   const enginePercent = split ? bestE : marriedPercent;

@@ -45,6 +45,7 @@ function synthPcm(
     signal?: boolean;
     engineScale?: number;
     rotorScale?: number;
+    noiseScale?: number;
     profile?: AircraftProfile;
   } = {},
 ) {
@@ -84,7 +85,7 @@ function synthPcm(
   for (let i = 0; i < N; i++) {
     const white = rand() * 2 - 1;
     lp += 0.18 * (white - lp);
-    pcm[i] += 0.05 * white + 0.22 * lp;
+    pcm[i] += (opts.noiseScale ?? 1) * (0.05 * white + 0.22 * lp);
   }
   return pcm;
 }
@@ -345,4 +346,68 @@ test('range colors follow profile tach markings', () => {
   // Low confidence always grey; R44 display band preserved.
   assert.equal(rangeColor(103, R22_BETA2.ranges.rotor, 0.2), '#8a8a8a');
   assert.equal(rangeColor(101.8, R44.ranges.rotor, 0.64), '#2eff8b');
+});
+
+test('real R22 autorotation spectrum 2026-12-31 declares split, rotor ~101', () => {
+  // Fixture: exact spectrum snapshot from the widget in flight
+  // (48 kHz phone mic, FFT 32768). At capture the estimator fit
+  // rotor 100.95 / engine 72.62 with gain 1.13 but did NOT declare
+  // split (subsystem scores 4.13/4.74 under the old >5 gate) and
+  // headlined married 72.68%. Regression: split must declare and
+  // the headline must be the rotor fit.
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('./fixtures/r22-2026-12-31-autorotation.json', import.meta.url),
+      'utf8',
+    ),
+  );
+  const binHz = fixture.sampleRate / fixture.fftSize;
+  const maxBin = Math.round(
+    fixture.spectrumHzDb[fixture.spectrumHzDb.length - 1][0] / binHz,
+  );
+  const db = new Float32Array(maxBin + 1).fill(-120);
+  for (const [freqHz, dbValue] of fixture.spectrumHzDb) {
+    db[Math.round(freqHz / binHz)] = dbValue;
+  }
+  const est = estimateFromSpectrum(db, fixture.sampleRate, fixture.fftSize, {
+    profile: R22_BETA2,
+  });
+  assert.equal(est.split, true, 'real autorotation must declare split');
+  assert.ok(
+    Math.abs(est.rotorPercent - 100.9) <= 1.0,
+    `rotor expected 100.9 ±1, got ${est.rotorPercent.toFixed(3)}`,
+  );
+  assert.ok(
+    Math.abs(est.enginePercent - 72.6) <= 1.5,
+    `engine expected 72.6 ±1.5, got ${est.enginePercent.toFixed(3)}`,
+  );
+  assert.equal(est.percent, est.rotorPercent);
+});
+
+test('R22 autorotation at real-world score levels declares split', () => {
+  // Noise x15 brings subsystem scores to ~4.9/6.3 (real capture:
+  // 4.13/4.74), far below clean synthetic ~12. Old >5 gate
+  // suppressed this; headline must be rotor, not married engine.
+  const est = estimateFromPcm(
+    synthPcm(101, 73, { seed: 9300, profile: R22_BETA2, noiseScale: 15 }),
+    SR,
+    { profile: R22_BETA2 },
+  );
+  assert.equal(
+    est.split,
+    true,
+    `scores ${est.rotorScoreDb.toFixed(2)}/${est.engineScoreDb.toFixed(2)}, gain ${(est.splitJointScoreDb - est.marriedJointScoreDb).toFixed(2)}`,
+  );
+  assert.ok(Math.abs(est.rotorPercent - 101) <= 0.5, `rotor ${est.rotorPercent.toFixed(2)}`);
+  assert.ok(Math.abs(est.enginePercent - 73) <= 1.0, `engine ${est.enginePercent.toFixed(2)}`);
+});
+
+test('R22 married governed at real-world score levels does not split', () => {
+  const est = estimateFromPcm(
+    synthPcm(103, 103, { seed: 9301, profile: R22_BETA2, noiseScale: 15 }),
+    SR,
+    { profile: R22_BETA2 },
+  );
+  assert.equal(est.split, false);
+  assert.ok(Math.abs(est.rotorPercent - 103) <= 0.5, `rotor ${est.rotorPercent.toFixed(2)}`);
 });

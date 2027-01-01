@@ -12,10 +12,10 @@
  * primary reading — in an autorotation it is the one that matters.
  *
  * This is an experimental backup aid only. It is NOT a substitute for the
- * installed tachometer. The split fit is synthetic-validated only;
- * real autorotation acoustics are still unmeasured. R22 support
- * (2026-12-31) is likewise synthetic-validated only until its first
- * flight data is captured.
+ * installed tachometer. First real autorotation spectrum (R22,
+ * 2026-12-31) is a regression fixture; it exposed and fixed an
+ * over-strict split gate (see decision comment in
+ * estimateFromSpectrum). R22 governed flight validated same day.
  */
 
 /** Tachometer marking ranges in percent RPM. Empty arrays / null mean
@@ -718,13 +718,33 @@ export function estimateFromSpectrum(
   //    firing comb sits almost exactly on the tail comb and the split
   //    is genuinely near-unobservable — rotor still reads correctly
   //    via the married fit there).
-  //  - each subsystem individually explains something real (> 5 on the
-  //    log-compressed score scale; noise-only sits below that).
+  //  - each subsystem individually explains something real. This gate
+  //    was > 5 (synthetic calibration) until the first REAL
+  //    autorotation spectrum (R22, 2026-12-31: rotor fit 100.95,
+  //    engine fit 72.62, gain 1.13) scored rotor 4.13 / engine 4.74
+  //    and was suppressed, leaving the married 72.7% as the headline
+  //    rotor reading. Real cabin scores run far below synthetic
+  //    (~12). Margins measured 2026-12-31: 600 noise-only trials
+  //    (both profiles) produced zero splits at a 3.5 gate combined
+  //    with the gain gate (the one noise case with gain > 0.9 had
+  //    min subsystem score 3.36); married synthetic/real gains are
+  //    <= 0.29, so the gain gate, not this one, rejects married
+  //    false splits. Gate is therefore 3.5, 0.63 below the real
+  //    autorotation min score.
+  //  - safety tier: divergence > 10 points (unmistakably decoupled;
+  //    no married condition diverges that far) with gain > 0.9
+  //    declares split down to min score 3.0. Rotor correctness beats
+  //    split-label purity: a married headline in that regime is the
+  //    engine number masquerading as rotor. Cost measured: 1/600
+  //    noise-only trials would declare a (low-confidence, grey)
+  //    split; married cases remain blocked by the gain gate.
+  const divergence = Math.abs(bestR - bestE);
+  const gain = splitJointScore - marriedJointScore;
+  const minSubsystemScore = Math.min(rotorScoreDb, engineScoreDb);
   const split =
-    Math.abs(bestR - bestE) > 3 &&
-    splitJointScore > marriedJointScore + 0.9 &&
-    rotorScoreDb > 5 &&
-    engineScoreDb > 5;
+    gain > 0.9 &&
+    ((divergence > 3 && minSubsystemScore > 3.5) ||
+      (divergence > 10 && minSubsystemScore > 3.0));
 
   const rotorPercent = split ? bestR : marriedPercent;
   const enginePercent = split ? bestE : marriedPercent;

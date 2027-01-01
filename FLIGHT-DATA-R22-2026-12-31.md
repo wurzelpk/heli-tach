@@ -18,3 +18,14 @@
   at governed RPM on first flight, pending installed-tach comparison.
 - Full spectrum JSON is in the Dec 31 15:07 PST message in the
   HeliTach side chat.
+
+## Autorotation spectrum 15:48 PST (48 kHz, phone mic)
+- Rotor fit 100.95%, engine fit 72.62%, divergence 28.3, split gain
+  1.13 — but split NOT declared: subsystem scores rotor 4.13 /
+  engine 4.74 failed the synthetic-calibrated >5 gate. Headline
+  showed married 72.68% (engine masquerading as rotor).
+- Fix: subsystem gate 5 -> 3.5 (noise ceiling measured 3.70 max over
+  600 trials, gain gate >0.9 does the married rejection), plus
+  headline-safety tier divergence>10 down to 3.0. Fixture:
+  app/test/fixtures/r22-2026-12-31-autorotation.json (byte-exact).
+  Now declares split, rotor 100.95 / engine 72.67, conf 0.17 (grey).
