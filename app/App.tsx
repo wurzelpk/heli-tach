@@ -26,6 +26,12 @@ import {
   spectrumDbFromPcm,
   type Estimate,
 } from './src/estimator';
+import {
+  describeInput,
+  pinBuiltInMic,
+  unpinBuiltInMic,
+  type InputInfo,
+} from './modules/built-in-mic/src';
 
 const FFT_SIZE = 32768; // ~2 s window at 16 kHz
 const HOP_SAMPLES = 4096; // estimate ~4x per second
@@ -44,6 +50,8 @@ interface LogEntry {
   tail: number;
   confidence: number;
   scoreDb: number;
+  /** Audio input port type at START, e.g. MicrophoneBuiltIn. */
+  inputPort?: string;
 }
 
 function Gauge({
@@ -92,6 +100,7 @@ export default function App() {
   const logRef = useRef<LogEntry[]>([]);
   const spectrumRef = useRef<{ sampleRate: number; db: Float32Array } | null>(null);
   const btWarnedRef = useRef(false);
+  const inputRef = useRef<InputInfo | null>(null);
 
   const onBuffer = useCallback((buffer: AudioStreamBuffer) => {
     const channels = Math.max(1, buffer.channels);
@@ -165,6 +174,7 @@ export default function App() {
         tail: est.tailRotorRpm,
         confidence: est.confidence,
         scoreDb: est.scoreDb,
+        inputPort: inputRef.current?.portType,
       });
       setLogCount(logRef.current.length);
     }
@@ -185,6 +195,10 @@ export default function App() {
         return;
       }
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      // Pin the iPhone's own mic (never the Bluetooth headset — see
+      // modules/built-in-mic). After setAudioModeAsync so expo-audio's
+      // session config is in place; before stream.start().
+      inputRef.current = await pinBuiltInMic();
       ringRef.current = new Float32Array(FFT_SIZE);
       writeRef.current = 0;
       filledRef.current = 0;
@@ -193,7 +207,9 @@ export default function App() {
       btWarnedRef.current = false;
       await stream.start();
       setRunning(true);
-      setStatus('Listening… first reading in about 2 seconds.');
+      setStatus(
+        `${describeInput(inputRef.current)} Listening… first reading in about 2 seconds.`,
+      );
     } catch (e) {
       setStatus(`Could not start microphone: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -201,6 +217,7 @@ export default function App() {
 
   const stop = useCallback(() => {
     stream.stop();
+    void unpinBuiltInMic();
     setRunning(false);
     setStatus('Stopped. Share the log below for post-flight analysis.');
   }, [stream]);
@@ -233,6 +250,7 @@ export default function App() {
       message: JSON.stringify({
         capturedAt: new Date().toISOString(),
         aircraft: profileRef.current.id,
+        input: inputRef.current,
         sampleRate: snap.sampleRate,
         fftSize: FFT_SIZE,
         estimate: prevRef.current,

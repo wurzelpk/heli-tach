@@ -81,10 +81,10 @@ readings improved after disabling Bluetooth on the iPhone. Both
 surfaces now warn when input sample rate is <=16 kHz.
 - expo-audio AudioMode has no input/Bluetooth selection (checked
   SDK 58 docs Dec 31, 2026).
-- Native fix for Expo app: small local Expo module (Swift) calling
-  AVAudioSession.setPreferredInput(builtInMic) after
-  setAudioModeAsync, re-pinning on route-change notifications, and
-  reporting currentRoute input port type to JS for display. Needs a
-  new EAS build; verify on device with headset connected.
+- Native fix BUILT Dec 31, 2026: local Expo module
+  app/modules/built-in-mic (Swift setPreferredInput + route-change
+  re-pin, input shown in status/log/spectrum; autolinking verified,
+  Swift uncompiled here). Needs a new EAS build + device test with
+  headset connected (checklist in README).
 - Widget/web cannot force input device; warning + disable-BT is the
   workaround there.

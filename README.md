@@ -314,6 +314,50 @@ a fresh Mac — they mirror the proven neti-app flow. Detailed version:
 If any step errors, copy the exact error text to Marge — EAS errors are
 usually one missing yes/no or an expired Apple session.
 
+### Built-in mic pinning (native module, Dec 31, 2026)
+
+The Dec 31 R22 flight took audio from the Bluetooth headset (16 kHz
+HFP route) until Bluetooth was disabled on the iPhone. The native app
+now pins the iPhone's own microphone via a local Expo module,
+`app/modules/built-in-mic/` (Swift `AVAudioSession.setPreferredInput`
++ route-change re-pinning; expo-audio has no input selection). On
+START the status line names the actual input, e.g.
+"Input: iPhone Microphone · 48000 Hz"; a Bluetooth input shows a loud
+warning. Log entries and spectrum snapshots record the input port.
+This is a native change: it only takes effect in a new EAS build.
+
+Rebuild on the Mac (from the repo root):
+
+```sh
+git pull
+cd app
+npm install
+npm test
+npx eas-cli build --platform ios --profile production
+npx eas-cli submit --platform ios --profile production --latest
+```
+
+(If `git pull` complains about local changes to `app/app.json` from
+`eas init`, keep your local version — it holds the EAS project ID.
+Before building, make sure `app/assets/icon.png` is the real PNG, not
+the base64-text placeholder in the repo: run
+`python3 ../tools/make-icon.py` or copy the real icon over it.)
+
+Device test checklist (ground, engine off is fine):
+
+1. Headset on, connected to the iPhone by Bluetooth (do NOT disable
+   Bluetooth — that's the point of the test).
+2. Install the new build from TestFlight, open Heli Tach, tap START.
+3. Status should read "Input: iPhone Microphone" (sample rate
+   44100/48000, not 16000). Talk/tap near the phone's bottom edge —
+   readings should respond to the phone mic, not the headset.
+4. While running, power the headset off and back on; let it
+   reconnect. The app should stay on / return to the iPhone mic
+   (route-change re-pin). STOP, then START again and re-check step 3.
+5. If status instead warns about a Bluetooth input, copy the exact
+   status text to Marge — pinning failed and the disable-Bluetooth
+   workaround still applies.
+
 ### Later iterations
 
 - JS-only changes (estimator tuning, UI): after the first TestFlight
