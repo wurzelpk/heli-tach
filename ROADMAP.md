@@ -74,3 +74,17 @@ localStorage); Expo does not (no storage dep — defaults to R44).
 1 (estimator core done synthetically; needs real autorotation data) → 3 (done
 synthetically 2026-12-31; needs first R22 flight data) → 4 (display; R22 ranges
 now encoded, R44 ranges still to verify from POH) → 2 (small, any time).
+
+## Bluetooth headset mic (learned Dec 31, 2026 R22 flight)
+Widget in Muse app took audio from the BT headset (16 kHz HFP route);
+readings improved after disabling Bluetooth on the iPhone. Both
+surfaces now warn when input sample rate is <=16 kHz.
+- expo-audio AudioMode has no input/Bluetooth selection (checked
+  SDK 58 docs Dec 31, 2026).
+- Native fix for Expo app: small local Expo module (Swift) calling
+  AVAudioSession.setPreferredInput(builtInMic) after
+  setAudioModeAsync, re-pinning on route-change notifications, and
+  reporting currentRoute input port type to JS for display. Needs a
+  new EAS build; verify on device with headset connected.
+- Widget/web cannot force input device; warning + disable-BT is the
+  workaround there.

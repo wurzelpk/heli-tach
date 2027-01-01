@@ -680,8 +680,13 @@ async function start() {
   requestWakeLock();
   $('toggle').textContent = 'STOP';
   $('toggle').classList.add('running');
-  $('status').textContent = 'Listening at ' + audioCtx.sampleRate +
-    ' Hz, FFT ' + analyser.fftSize + '. Leave it alone in flight.';
+  // 16 kHz is the Bluetooth HFP rate: the headset mic, not the phone.
+  // Dec 31, 2026 R22 flight: BT headset route degraded readings until
+  // Bluetooth was disabled on the phone.
+  $('status').textContent = audioCtx.sampleRate <= 16000
+    ? 'WARNING: ' + audioCtx.sampleRate + ' Hz — likely Bluetooth headset mic, not phone mic. Disable Bluetooth, then STOP/START.'
+    : 'Listening at ' + audioCtx.sampleRate +
+      ' Hz, FFT ' + analyser.fftSize + '. Leave it alone in flight.';
 }
 
 function stop() {

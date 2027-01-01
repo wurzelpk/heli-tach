@@ -91,6 +91,7 @@ export default function App() {
   const prevRef = useRef<Estimate | null>(null);
   const logRef = useRef<LogEntry[]>([]);
   const spectrumRef = useRef<{ sampleRate: number; db: Float32Array } | null>(null);
+  const btWarnedRef = useRef(false);
 
   const onBuffer = useCallback((buffer: AudioStreamBuffer) => {
     const channels = Math.max(1, buffer.channels);
@@ -99,6 +100,11 @@ export default function App() {
     let mono = new Float32Array(frames);
     for (let i = 0; i < frames; i++) mono[i] = raw[i * channels];
 
+    // 16 kHz is the Bluetooth HFP rate: headset mic, not phone mic.
+    if (buffer.sampleRate <= 16000 && !btWarnedRef.current) {
+      btWarnedRef.current = true;
+      setStatus('WARNING: 16 kHz input — likely Bluetooth headset mic. Disable Bluetooth, then STOP/START.');
+    }
     const factor = Math.max(1, Math.round(buffer.sampleRate / TARGET_RATE));
     if (factor > 1) mono = decimate(mono, factor);
     rateRef.current = buffer.sampleRate / factor;
@@ -184,6 +190,7 @@ export default function App() {
       filledRef.current = 0;
       sinceEstimateRef.current = 0;
       prevRef.current = null;
+      btWarnedRef.current = false;
       await stream.start();
       setRunning(true);
       setStatus('Listening… first reading in about 2 seconds.');
@@ -283,6 +290,7 @@ export default function App() {
                 setProfileId(p.id);
                 setEstimate(null);
                 prevRef.current = null;
+      btWarnedRef.current = false;
                 setStatus(
                   `${p.label} selected. Check this matches the helicopter before START.`,
                 );
